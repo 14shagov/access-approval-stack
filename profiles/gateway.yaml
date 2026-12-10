@@ -1,0 +1,16 @@
+# Внешний шлюз завершает TLS; интерфейсы ERPNext и Activepieces доступны по туннелю.
+services:
+  caddy:
+    ports:
+      - host_ip: "${PROXY_BIND_ADDRESS:-127.0.0.1}"
+        published: "${PROXY_HTTP_PORT:-80}"
+        target: 8081
+        protocol: tcp
+      - host_ip: "127.0.0.1"
+        published: "${ERP_TUNNEL_HTTPS_PORT:-39443}"
+        target: 9443
+        protocol: tcp
+      - host_ip: "127.0.0.1"
+        published: "${AP_TUNNEL_HTTPS_PORT:-39444}"
+        target: 9444
+        protocol: tcp

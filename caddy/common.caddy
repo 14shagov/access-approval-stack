@@ -27,15 +27,3 @@
 		}
 	}
 }
-
-# Цели редиректа заданы конфигурацией, не произвольным Host из запроса.
-# Если хост общий, со входного HTTP-порта ведём на ERPNext.
-(public-redirects) {
-	@erp host {$ERP_HOST}
-	@ap host {$AP_HOST}
-	route {
-		redir @erp https://{$ERP_HOST}:{$ERP_PORT}{uri} permanent
-		redir @ap https://{$AP_HOST}:{$AP_PORT}{uri} permanent
-		respond 421
-	}
-}

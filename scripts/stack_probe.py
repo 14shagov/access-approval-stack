@@ -7,6 +7,7 @@ import json
 import os
 import sys
 from http.cookies import SimpleCookie
+from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
@@ -83,9 +84,14 @@ def worker():
 
 def ap_flags():
 	data = get_json(f"{AP}/flags")
-	expected = origin(os.environ["AP_ORIGIN"])
+	expected = origin(os.environ["AP_TUNNEL_ORIGIN"])
 	return (origin(data["PUBLIC_URL"]) == expected
 		and origin(data["WEBHOOK_URL_PREFIX"], "/api/v1/webhooks") == expected)
+
+
+def erp_host_name():
+	site_path = Path("/home/frappe/frappe-bench/sites") / os.environ["ERP_SITE"] / "site_config.json"
+	return json.loads(site_path.read_text(encoding="utf-8")).get("host_name") == os.environ["ERP_ORIGIN"]
 
 
 def main():
@@ -104,8 +110,9 @@ def main():
 		print(f"  СБОЙ {label}")
 
 	check("ERPNext ping (внутри сети)", lambda: get_response(f"{ERP}/api/method/ping")[0] == 200)
+	check("ERPNext host_name совпадает с публичным ERP_ORIGIN", erp_host_name)
 	check("Activepieces health (внутри сети)", lambda: get_response(f"{AP}/health")[0] == 200)
-	check("Activepieces PUBLIC_URL и WEBHOOK_URL_PREFIX совпадают с внешним адресом", ap_flags)
+	check("Activepieces PUBLIC_URL и WEBHOOK_URL_PREFIX совпадают с адресом TLS-туннеля", ap_flags)
 	check("воркер Activepieces виден", worker)
 	try:
 		headers = erp_session()

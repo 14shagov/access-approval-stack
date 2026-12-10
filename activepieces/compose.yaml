@@ -1,6 +1,6 @@
 # Источник: https://github.com/activepieces/activepieces/tree/0.93.0, файл docker-compose.yml.
 # Отличия от исходной конфигурации:
-#   - порт 8080 наружу не публикуется (точка входа — Caddy);
+#   - порт приложения наружу не публикуется (точка входа — Caddy);
 #   - секреты передаются переменными из корневого .env, а не env_file целиком,
 #     чтобы пароли ERPNext не попадали в контейнеры Activepieces;
 #   - worker: одна реплика вместо пяти, свой внутренний AP_FRONTEND_URL;
@@ -41,8 +41,8 @@ services:
         AP_ENCRYPTION_KEY: ${AP_ENCRYPTION_KEY}
         AP_JWT_SECRET: ${AP_JWT_SECRET}
       AP_CONTAINER_TYPE: APP
-      # Тот же публичный HTTPS-адрес, что у Caddy. Из него строятся ссылки и webhook.
-      AP_FRONTEND_URL: https://${AP_HOST:-${RFA_DEFAULT_AP_HOST:?для STACK_MODE=vm задайте AP_HOST}}:${AP_PORT:-${RFA_DEFAULT_AP_PORT}}
+      # UI открывается через SSH-туннель. Публичный URL регистрации Telegram — отдельно.
+      AP_FRONTEND_URL: https://localhost:${AP_TUNNEL_HTTPS_PORT:-39444}
     volumes:
       - app-cache:/usr/src/app/cache
     # Проверено в контейнере: /api/v1/health отвечает 200 на внутреннем порту 80.
@@ -67,8 +67,8 @@ services:
     environment:
       <<: *ap-env
       AP_CONTAINER_TYPE: WORKER
-      # Воркер обращается к приложению по внутреннему имени: публичный адрес
-      # из браузера внутри контейнера означает «я сам», и страница Workers пустеет.
+      # Воркер обращается к приложению по внутреннему имени: localhost UI
+      # внутри контейнера означает «я сам», и страница Workers пустеет.
       AP_FRONTEND_URL: http://app
     volumes:
       - app-cache:/usr/src/app/cache

@@ -1,0 +1,52 @@
+{
+	auto_https disable_redirects
+}
+
+import common.caddy
+
+(edge-headers) {
+	# Сохраняем Host. Caddy строит X-Forwarded-For и X-Forwarded-Host сам
+	# (trusted_proxies не настроены), схема снаружи всегда HTTPS.
+	header_up X-Forwarded-Proto https
+	header_up -Forwarded
+	header_up -X-Forwarded-Port
+	header_up -X-Real-IP
+}
+
+# HTTP только от внешнего шлюза: прямой ingress ограничивается на ВМ/в сети.
+http://:8081 {
+	import access-log
+
+	handle /api/v1/webhooks/* {
+		# Async-эндпоинт AP 0.93.0 возвращает 200 до проверки в триггере.
+		# Проверяем непустой секрет до очереди. {env.*} не пишется в JSON-конфиг Caddy как значение.
+		@authorized `({env.TELEGRAM_WEBHOOK_SECRET} != '' && {http.request.header.X-Telegram-Bot-Api-Secret-Token} == {env.TELEGRAM_WEBHOOK_SECRET}) || ({env.RFA_WEBHOOK_SECRET} != '' && {http.request.header.X-Rfa-Webhook-Secret} == {env.RFA_WEBHOOK_SECRET})`
+		handle @authorized {
+			reverse_proxy app:80 {
+				import edge-headers
+				# Публичные флоу используют секретные заголовки, не внутренний raw payload AP.
+				header_up -Authorization
+			}
+		}
+		handle {
+			respond "RFA webhook authorization required" 403
+		}
+	}
+	handle {
+		reverse_proxy frontend:8080 {
+			import edge-headers
+		}
+	}
+}
+
+https://localhost:9443 {
+	tls internal
+	import access-log
+	reverse_proxy frontend:8080
+}
+
+https://localhost:9444 {
+	tls internal
+	import access-log
+	reverse_proxy app:80
+}

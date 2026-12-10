@@ -74,17 +74,6 @@ ensure_secret() { # ключ команда [аргументы]
     say "  сгенерировано: $key"
   fi
 }
-ask() { # вопрос значение_по_умолчанию
-  local question="$1" default="${2:-}" answer
-  if [ ! -t 0 ]; then printf '%s' "$default"; return; fi
-  if [ -n "$default" ]; then
-    printf '%s [%s]: ' "$question" "$default" >&2
-  else
-    printf '%s: ' "$question" >&2
-  fi
-  read -r answer || true
-  printf '%s' "${answer:-$default}"
-}
 
 # --- проверки окружения -------------------------------------------------------
 
@@ -111,55 +100,14 @@ else
   say "Используется существующий .env"
 fi
 
-# --- режим работы -------------------------------------------------------------
-
-mode="$(rfa_config_value STACK_MODE .env)"
-if [ -z "$mode" ]; then
-  mode="$(ask 'Режим стека: local или vm' 'local')"
-fi
-case "$mode" in
-  local|vm) ;;
-  *) die 'STACK_MODE должен быть local или vm' ;;
-esac
-env_set STACK_MODE "$mode"
-tls="$(rfa_config_value TLS_MODE .env)"
-if [ -z "$tls" ]; then
-  if [ "$mode" = vm ]; then tls="$(ask 'TLS_MODE: internal, acme или proxy' 'internal')"; else tls=internal; fi
-fi
-case "$tls" in internal|acme|proxy) ;; *) die 'TLS_MODE должен быть internal, acme или proxy' ;; esac
-env_set TLS_MODE "$tls"
-export STACK_MODE="$mode" TLS_MODE="$tls"
-
-if [ "$mode" = vm ] || [ "$tls" = acme ]; then
-  erp_host="$(rfa_config_value ERP_HOST .env)"
-  ap_host="$(rfa_config_value AP_HOST .env)"
-  [ -n "$erp_host" ] || erp_host="$(ask 'DNS-имя ERPNext (ERP_HOST)')"
-  [ -n "$ap_host" ] || ap_host="$(ask 'DNS-имя Activepieces (AP_HOST)')"
-  [ -n "$erp_host" ] && [ -n "$ap_host" ] || die 'задайте ERP_HOST и AP_HOST'
-  export ERP_HOST="$erp_host" AP_HOST="$ap_host"
-fi
-if [ "$tls" = acme ]; then
-  email="$(rfa_config_value ACME_EMAIL .env)"
-  [ -n "$email" ] || email="$(ask 'Контактный адрес для ACME (ACME_EMAIL)')"
-  [[ "$email" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$ ]] || die 'задайте корректный ACME_EMAIL'
-  export ACME_EMAIL="$email"
-fi
+# --- внешний HTTPS-шлюз и туннели --------------------------------------------
 
 rfa_resolve_endpoints .env || exit 2
 site="$RFA_ERP_SITE"
-[[ "$site" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]] || die 'недопустимое ERPNEXT_SITE_NAME'
-if [ "$mode" = vm ] || [ "$tls" = acme ]; then
-  env_set ERP_HOST "$RFA_ERP_HOST"
-  env_set AP_HOST "$RFA_AP_HOST"
-fi
-[ "$tls" != acme ] || env_set ACME_EMAIL "$email"
-say "Режим: $RFA_MODE, TLS: $RFA_TLS"
-if [ "$RFA_MODE" = vm ]; then
-  if [ "$skip_preflight" = yes ]; then
-    say 'Предварительные проверки ВМ пропущены по --skip-preflight'
-  else
-    bash scripts/preflight.sh || die 'предварительные проверки ВМ не прошли'
-  fi
+if [ "$skip_preflight" = yes ]; then
+  say 'Предварительные проверки ВМ пропущены по --skip-preflight'
+else
+  bash scripts/preflight.sh || die 'предварительные проверки ВМ не прошли'
 fi
 
 # --- секреты ------------------------------------------------------------------
@@ -173,6 +121,9 @@ ensure_secret AP_JWT_SECRET rand_hex 32       # 64 hex-символа
 ensure_secret AP_ADMIN_PASSWORD rand_password
 ensure_secret TELEGRAM_WEBHOOK_SECRET rand_hex 24
 ensure_secret RFA_WEBHOOK_SECRET rand_hex 24
+# Одинаковые значения используют Caddy, импорт флоу и регистрация вебхуков.
+export TELEGRAM_WEBHOOK_SECRET="${TELEGRAM_WEBHOOK_SECRET:-$(env_get TELEGRAM_WEBHOOK_SECRET)}"
+export RFA_WEBHOOK_SECRET="${RFA_WEBHOOK_SECRET:-$(env_get RFA_WEBHOOK_SECRET)}"
 
 # Пароли тестовых учёток приложения: в репозиторий не попадают, только в .env.
 for account in DMITRY MARIA IVAN ANNA VIEWER ACTIVEPIECES_SVC; do
@@ -204,16 +155,15 @@ retry_docker() {
   return 1
 }
 
-if [ "$RFA_MODE" = vm ]; then
-  say 'Загружаю закреплённые образы (первый запуск зависит от сети)'
-  images="$(docker compose config --images)" || die 'не удалось определить образы Compose'
-  base="${RFA_BASE_IMAGE:-$(env_get RFA_BASE_IMAGE)}"
-  while IFS= read -r remote_image; do
-    remote_image="${remote_image%$'\r'}"
-    [ -n "$remote_image" ] && [ "$remote_image" != "$image" ] || continue
-    retry_docker "скачивание $remote_image" docker pull "$remote_image" || die "не удалось скачать $remote_image"
-  done < <(printf '%s\n%s\n' "$images" "${base:-frappe/erpnext:v16.60.0}" | sort -u)
-fi
+say 'Проверяю наличие закреплённых образов (первый запуск зависит от сети)'
+images="$(docker compose config --images)" || die 'не удалось определить образы Compose'
+base="${RFA_BASE_IMAGE:-$(env_get RFA_BASE_IMAGE)}"
+while IFS= read -r remote_image; do
+  remote_image="${remote_image%$'\r'}"
+  [ -n "$remote_image" ] && [ "$remote_image" != "$image" ] || continue
+  docker image inspect "$remote_image" >/dev/null 2>&1 && continue
+  retry_docker "скачивание $remote_image" docker pull "$remote_image" || die "не удалось скачать $remote_image"
+done < <(printf '%s\n%s\n' "$images" "${base:-frappe/erpnext:v16.60.0}" | sort -u)
 say "Образ ERPNext: $image"
 # Собираем всегда: при том же теге в образе может быть старый код приложения.
 # С кешем сборка занимает секунды, полная — только при изменении приложения или базы.
@@ -289,7 +239,7 @@ else
   say "  сайт создан"
 fi
 
-docker compose exec -T backend bench --site "$site" set-config host_name "$ERP_ORIGIN" >/dev/null \
+docker compose exec -T backend bench --site "$site" set-config host_name "$RFA_ERP_ORIGIN" >/dev/null \
   || die 'не удалось записать внешний адрес ERPNext'
 docker compose exec -T backend bench --site "$site" enable-scheduler >/dev/null 2>&1 \
   || die 'не удалось включить планировщик ERPNext'
@@ -358,15 +308,13 @@ docker compose exec -T backend bench --site "$site" execute \
 # Seed трекера применяется только отдельной командой после согласования текста.
 
 say 'Жду API Activepieces, настраиваю учётную запись, переменные и флоу'
-tg_base="${TELEGRAM_API_BASE:-$(env_get TELEGRAM_API_BASE)}"
+tg_base="$(rfa_config_value TELEGRAM_API_BASE .env)"
 tg_token="${TELEGRAM_BOT_TOKEN:-$(env_get TELEGRAM_BOT_TOKEN)}"
-tg_secret="${TELEGRAM_WEBHOOK_SECRET:-$(env_get TELEGRAM_WEBHOOK_SECRET)}"
 erp_base="$(env_get ERP_BASE_URL)"
 ap_status=0
 ap_output="$(
   AP_ADMIN_EMAIL="$ap_email" AP_ADMIN_PASSWORD="$(env_get AP_ADMIN_PASSWORD)" \
   TELEGRAM_API_BASE="${tg_base:-https://api.telegram.org}" TELEGRAM_BOT_TOKEN="$tg_token" \
-  TELEGRAM_WEBHOOK_SECRET="$tg_secret" RFA_WEBHOOK_SECRET="$(env_get RFA_WEBHOOK_SECRET)" \
   ERP_BASE_URL="${erp_base:-http://frontend:8080}" ERP_API_KEY="$(env_get ERP_API_KEY)" \
   ERP_API_SECRET="$(env_get ERP_API_SECRET)" \
   docker compose exec -T -e AP_INTERNAL_URL=http://app \
@@ -386,8 +334,7 @@ dispatch_id="$(printf '%s\n' "$ap_output" | sed -n 's/.*"dispatch_flow_id": "\([
 [ -n "$notify_id" ] && [ -n "$dispatch_id" ] || die 'не получены оба ID опубликованных флоу'
 
 say '  флоу готовы, создаю webhook ERPNext'
-RFA_WEBHOOK_SECRET="$(env_get RFA_WEBHOOK_SECRET)" \
-  docker compose exec -T -e RFA_WEBHOOK_SECRET backend bench --site "$site" execute \
+docker compose exec -T -e RFA_WEBHOOK_SECRET backend bench --site "$site" execute \
   "frappe.get_attr('rfa_access.setup.webhook.ensure_webhook')(secret=__import__('os').environ.get('RFA_WEBHOOK_SECRET'), url='http://app/api/v1/webhooks/$notify_id')" \
   >/dev/null || die 'не удалось настроить webhook ERPNext'
 docker compose exec -T backend bench --site "$site" execute \
@@ -406,8 +353,9 @@ fi
 
 say ""
 say "Готово. Адреса:"
-say "  ERPNext:      $ERP_ORIGIN"
-say "  Activepieces: $AP_ORIGIN"
+say "  ERPNext через внешний шлюз: $RFA_ERP_ORIGIN"
+say "  ERPNext по SSH-туннелю:     $RFA_ERP_TUNNEL_ORIGIN"
+say "  Activepieces по SSH-туннелю: $RFA_AP_TUNNEL_ORIGIN"
 say ""
 say "Секреты лежат в .env (в Git не попадает). Пароли не печатаются:"
 say "  ERPNext:      Administrator, пароль в ADMIN_PASSWORD"

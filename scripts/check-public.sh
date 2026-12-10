@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Публичная диагностика только по HTTPS: сертификат, API и редиректы без перехода.
+# Публичная диагностика только по HTTPS; секреты или ID флоу не нужны.
 set +x
 set -uo pipefail
 export LC_ALL=C
 
 usage() {
-  printf '%s\n' 'Использование: bash scripts/check-public.sh <https://ERP[:порт]> [<https://Activepieces[:порт]>]' \
-    'Один origin проверяет оба API; два origin нужны для разных хостов или портов.' \
-    'При внутреннем CA добавьте корневой сертификат в доверенные или задайте CURL_CA_BUNDLE.' \
+  printf '%s\n' 'Использование: bash scripts/check-public.sh <ERP_ORIGIN> [<TELEGRAM_WEBHOOK_BASE_URL>]' \
+    'Второй HTTPS-origin нужен только если адрес доставки Telegram отличается.' \
+    'Нужен доверенный CA; для отдельного CA можно задать CURL_CA_BUNDLE.' \
     'Требуются curl ≥ 7.88 с поддержкой %{certs} и openssl; HTTP-порт не предполагается.'
 }
 
@@ -28,8 +28,8 @@ for tool in curl openssl awk; do
   command -v "$tool" >/dev/null 2>&1 || { printf 'ОШИБКА: не найден %s.\n' "$tool" >&2; exit 2; }
 done
 
-erp="${1%/}" ap="${2-$1}" failures=0
-ap="${ap%/}"
+erp="${1%/}" delivery="${2-$1}" failures=0
+delivery="${delivery%/}"
 ca_args=()
 # Schannel не читает CURL_CA_BUNDLE сам, но принимает явный --cacert.
 if [[ -n "${CURL_CA_BUNDLE:-}" ]]; then ca_args=(--cacert "$CURL_CA_BUNDLE"); fi
@@ -37,7 +37,7 @@ if [[ -n "${CURL_CA_BUNDLE:-}" ]]; then ca_args=(--cacert "$CURL_CA_BUNDLE"); fi
 location_safe() {
   local url="$1" scheme remain authority re='^([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]+)?$'
   url="${url%%\?*}"; url="${url%%\#*}"
-  if [[ ! "$url" =~ ^[!-~]+$ || "$url" == *\\* ]]; then
+  if [[ ! "$url" =~ ^[!-~]+$ || "$url" == *\\* || "${url,,}" == */api/v1/webhooks/* ]]; then
     printf '[скрыто]'; return
   fi
   case "${url,,}" in
@@ -88,7 +88,7 @@ probe() {
   [[ "$code" =~ ^[0-9]{3}$ ]] || code=000
   printf '%s: HTTP %s\n' "$label" "$code"
   if (( status != 0 )) || [[ "$code" == 000 ]]; then
-    if [[ "$kind" == api ]]; then
+    if [[ "$kind" != redirect ]]; then
       printf '  FAIL: HTTPS-запрос не выполнен (curl=%s); проверьте сеть, имя и доверенный CA.\n' "$status"
       failures=$((failures + 1))
     else
@@ -98,19 +98,33 @@ probe() {
   fi
   if [[ -n "$location" ]]; then printf '  Location: %s\n' "$(location_safe "$location")"; fi
   if [[ "$cert" == cert ]]; then show_certificate "$response"; fi
-  if [[ "$kind" == api && "$code" != 200 ]]; then
-    printf '  FAIL: ожидался HTTP 200 без редиректа.\n'
+  if [[ "$kind" != redirect && "$code" != "$kind" ]]; then
+    printf '  FAIL: ожидался HTTP %s без редиректа.\n' "$kind"
     failures=$((failures + 1))
   fi
 }
 
-probe 'ERPNext ping' "$erp/api/method/ping" api cert
-if [[ "$ap" == "$erp" ]]; then
-  probe 'Activepieces health' "$ap/api/v1/health" api no-cert
-  probe 'HTTPS /' "$erp/" redirect no-cert
-else
-  probe 'Activepieces health' "$ap/api/v1/health" api cert
-  probe 'ERPNext HTTPS /' "$erp/" redirect no-cert
-  probe 'Activepieces HTTPS /' "$ap/" redirect no-cert
+probe_denied() {
+  local label="$1" origin="$2" response code status=0
+  # Фиктивный путь: не нужен реальный webhook URL. Отличаем отказ Caddy от 403/404 любого upstream.
+  response="$(curl -q -sS --proto '=https' --globoff --connect-timeout 5 --max-time 15 --max-filesize 4096 \
+    "${ca_args[@]}" --header 'Content-Type: application/json' --data-binary '{"update_id":0}' \
+    --write-out $'\n%{http_code}' -- "$origin/api/v1/webhooks/rfa-edge-no-secret-probe" 2>/dev/null)" || status="$?"
+  code="${response##*$'\n'}"
+  [[ "$code" =~ ^[0-9]{3}$ ]] || code=000
+  printf '%s: HTTP %s\n' "$label" "$code"
+  if (( status != 0 )) || [[ "$code" != 403 || "${response%$'\n'*}" != 'RFA webhook authorization required' ]]; then
+    printf '  FAIL: ожидался отказ Caddy без секретного заголовка (HTTPS, HTTP 403).\n'
+    failures=$((failures + 1))
+  fi
+}
+
+probe 'ERPNext ping' "$erp/api/method/ping" 200 cert
+probe 'ERPNext HTTPS /' "$erp/" redirect no-cert
+probe 'Activepieces health не опубликован' "$erp/api/v1/health" 404 no-cert
+probe 'Activepieces flags не опубликованы' "$erp/api/v1/flags" 404 no-cert
+probe_denied 'Webhook без секрета на ERP_ORIGIN' "$erp"
+if [[ "$delivery" != "$erp" ]]; then
+  probe_denied 'Webhook без секрета на TELEGRAM_WEBHOOK_BASE_URL' "$delivery"
 fi
 exit "$((failures > 0))"

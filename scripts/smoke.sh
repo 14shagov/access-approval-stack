@@ -5,7 +5,7 @@ set -uo pipefail
 set +x
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$ROOT"
+cd "$ROOT" || exit 1
 source scripts/stack-config.sh
 
 failures=0
@@ -20,86 +20,101 @@ env_get() {
 
 [ -f .env ] || { printf 'СБОЙ: нет .env (запустите scripts/bootstrap.sh)\n'; exit 1; }
 command -v docker >/dev/null 2>&1 || { printf 'СБОЙ: нет docker\n'; exit 1; }
+command -v curl >/dev/null 2>&1 || { printf 'СБОЙ: нет curl\n'; exit 1; }
 
 rfa_resolve_endpoints .env || exit 2
 
-printf 'Режим: %s, TLS: %s, сайт: %s\n' "$RFA_MODE" "$RFA_TLS" "$RFA_ERP_SITE"
+check_caddy_ports() {
+  local target address port want_address want_port
+  local -A seen=()
+  while read -r target address port; do
+    [[ -n "$target" ]] || continue
+    case "$target" in
+      8081/tcp) want_address="$RFA_EDGE_BIND_ADDRESS" want_port="$RFA_EDGE_HTTP_PORT" ;;
+      9443/tcp) want_address=127.0.0.1 want_port="$RFA_ERP_TUNNEL_PORT" ;;
+      9444/tcp) want_address=127.0.0.1 want_port="$RFA_AP_TUNNEL_PORT" ;;
+      *) bad 'Caddy: лишняя публикация порта'; continue ;;
+    esac
+    address="$(rfa_normalize_bind "$address")" || address=''
+    if [[ "$address" != "$want_address" || "$port" != "$want_port" || -v 'seen[$target]' ]]; then
+      bad "Caddy: неверная публикация $target (ожидался единственный bind $want_address, порт $want_port)"
+    else
+      ok "Caddy: $target опубликован на $want_address, порт $want_port"
+    fi
+    seen[$target]=1
+  done <<< "$1"
+  for target in 8081/tcp 9443/tcp 9444/tcp; do
+    [[ -v 'seen[$target]' ]] || bad "Caddy: нет публикации $target"
+  done
+}
 
-printf 'Контейнеры:\n'
-for service in $(docker compose config --services); do
-  container="$(docker compose ps -aq "$service" 2>/dev/null || true)"
-  if [ -z "$container" ]; then
+printf 'Сайт: %s\n' "$RFA_ERP_SITE"
+services="$(docker compose config --services 2>/dev/null)" || { bad 'не удалось прочитать сервисы Compose'; exit 1; }
+[[ -n "$services" ]] || { bad 'Compose не вернул список сервисов'; exit 1; }
+
+printf 'Контейнеры и фактические публикации:\n'
+while IFS= read -r service; do
+  if ! containers="$(docker compose ps -aq "$service" 2>/dev/null)" || [[ -z "$containers" ]]; then
     bad "$service: нет контейнера"
     continue
   fi
-  state="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$container")"
-  case "$state" in
-    healthy|running) ok "$service: $state" ;;
-    exited)
-      code="$(docker inspect -f '{{.State.ExitCode}}' "$container")"
-      if [ "$service" = "configurator" ] && [ "$code" = "0" ]; then
-        ok "$service: завершился с кодом 0 (одноразовый)"
-      else
-        bad "$service: вышел с кодом $code"
-      fi
-      ;;
-    *) bad "$service: $state" ;;
-  esac
-done
+  while IFS= read -r container; do
+    if ! state="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}} {{.State.ExitCode}}' "$container" 2>/dev/null)"; then
+      bad "$service: не удалось прочитать состояние контейнера"
+      continue
+    fi
+    case "$state" in
+      'healthy '*|'running '*) ok "$service: ${state%% *}" ;;
+      'exited 0')
+        if [[ "$service" == configurator ]]; then ok "$service: завершился с кодом 0 (одноразовый)"
+        else bad "$service: остановлен"; fi ;;
+      *) bad "$service: $state" ;;
+    esac
+    if ! published="$(docker inspect --type container --format \
+      '{{range $port, $binds := .NetworkSettings.Ports}}{{range $binds}}{{printf "%s %s %s\n" $port .HostIp .HostPort}}{{end}}{{end}}' "$container" 2>/dev/null)"; then
+      bad "$service: не удалось проверить публикации Docker"
+    elif [[ "$service" == caddy ]]; then
+      check_caddy_ports "$published"
+    elif [[ -n "$published" ]]; then
+      bad "$service: не должен публиковать порты на хосте"
+    fi
+  done <<< "$containers"
+done <<< "$services"
 
 printf 'Проверки сервисов из сети Compose:\n'
-ERP_ORIGIN="$ERP_ORIGIN" AP_ORIGIN="$AP_ORIGIN" ADMIN_PASSWORD="$(env_get ADMIN_PASSWORD)" \
+ERP_ORIGIN="$RFA_ERP_ORIGIN" ERP_SITE="$RFA_ERP_SITE" AP_TUNNEL_ORIGIN="$RFA_AP_TUNNEL_ORIGIN" \
+  ADMIN_PASSWORD="$(env_get ADMIN_PASSWORD)" \
   AP_ADMIN_EMAIL="$(env_get AP_ADMIN_EMAIL)" AP_ADMIN_PASSWORD="$(env_get AP_ADMIN_PASSWORD)" \
-  docker compose exec -T -e ERP_ORIGIN -e AP_ORIGIN -e ADMIN_PASSWORD -e AP_ADMIN_EMAIL -e AP_ADMIN_PASSWORD \
+  docker compose exec -T -e ERP_ORIGIN -e ERP_SITE -e AP_TUNNEL_ORIGIN -e ADMIN_PASSWORD -e AP_ADMIN_EMAIL -e AP_ADMIN_PASSWORD \
   backend python - < scripts/stack_probe.py || bad 'не все внутренние HTTP-проверки прошли'
 
+probe_status() {
+  local label="$1" expected="$2" url="$3" code
+  shift 3
+  if code="$(curl -q --silent --globoff --noproxy '*' --connect-timeout 5 --max-time 20 \
+    --output /dev/null --write-out '%{http_code}' "$@" -- "$url")" && [[ "$code" == "$expected" ]]; then
+    ok "$label: HTTP $code"
+  else
+    [[ "$code" =~ ^[0-9]{3}$ ]] || code=000
+    bad "$label: HTTP $code, ожидался $expected"
+  fi
+}
+
 printf 'Граница Caddy:\n'
-if [ "$RFA_TLS" = proxy ]; then
-  printf '  SKIP внешний HTTPS через шлюз: проверьте с клиента командой bash scripts/check-public.sh\n'
-else
-  # Здесь только публичные ping/health, без авторизации. Доверие к сертификату
-  # и доступ снаружи проверяются отдельно (internal и staging здесь допустимы).
-  probe=(curl --disable --silent --noproxy '*' --max-time 20 --output /dev/null)
-  erp_ping="$("${probe[@]}" --insecure --write-out '%{http_code}' \
-    --resolve "$RFA_ERP_HOST:$RFA_ERP_PORT:127.0.0.1" "$ERP_ORIGIN/api/method/ping" || true)"
-  ap_health="$("${probe[@]}" --insecure --write-out '%{http_code}' \
-    --resolve "$RFA_AP_HOST:$RFA_AP_PORT:127.0.0.1" "$AP_ORIGIN/api/v1/health" || true)"
-  [ "$erp_ping" = 200 ] && ok 'ERPNext ping через Caddy: 200' || bad "ERPNext ping через Caddy: ${erp_ping:-нет ответа}"
-  [ "$ap_health" = 200 ] && ok 'Activepieces health через Caddy: 200' || bad "Activepieces health через Caddy: ${ap_health:-нет ответа}"
-  redirect="$("${probe[@]}" --write-out '%{http_code} %{redirect_url}' \
-    --resolve "$RFA_ERP_HOST:$EDGE_HTTP_PORT:127.0.0.1" "http://$RFA_ERP_HOST:$EDGE_HTTP_PORT/" || true)"
-  http_code="${redirect%% *}"
-  location="${redirect#* }"
-  if [[ "$http_code" =~ ^30[18]$ ]] && { [ "$location" = "$ERP_ORIGIN/" ] ||
-    { [ "$RFA_ERP_PORT" = 443 ] && [ "$location" = "https://$RFA_ERP_HOST/" ]; }; }; then
-    ok "редирект HTTP→HTTPS: $http_code"
-  else
-    bad "редирект HTTP→HTTPS (код ${http_code:-нет ответа} или неправильное назначение)"
-  fi
-fi
-
-printf 'Флоу Activepieces:\n'
-bash scripts/telegram-webhook.sh check || bad "проверка флоу Activepieces и webhook Telegram"
-
-printf 'Опубликованные порты:\n'
-before_ports=$failures
-caddy_ports=no
-for service in $(docker compose config --services); do
-  container="$(docker compose ps -q "$service" 2>/dev/null || true)"
-  [ -n "$container" ] || continue
-  published="$(docker port "$container" 2>/dev/null || true)"
-  [ -n "$published" ] || continue
-  if [ "$service" != caddy ]; then
-    bad "$service публикует порты наружу"
-  else
-    caddy_ports=yes
-    if [ "$RFA_MODE" = local ] && printf '%s\n' "$published" | grep -qv ' 127\.0\.0\.1:'; then
-      bad 'Caddy публикует порт не на 127.0.0.1'
-    fi
-  fi
+# Проверяем только loopback TLS с внутренним CA; публичный CA проверяет check-public.
+erp_tls=(--proto '=https' --insecure --resolve "localhost:$RFA_ERP_TUNNEL_PORT:127.0.0.1")
+ap_tls=(--proto '=https' --insecure --resolve "localhost:$RFA_AP_TUNNEL_PORT:127.0.0.1")
+edge_http=(--proto '=http' --header "Host: $RFA_ERP_AUTHORITY")
+probe_status 'ERPNext ping через TLS-туннель' 200 "$RFA_ERP_TUNNEL_ORIGIN/api/method/ping" "${erp_tls[@]}"
+probe_status 'Activepieces health через TLS-туннель' 200 "$RFA_AP_TUNNEL_ORIGIN/api/v1/health" "${ap_tls[@]}"
+probe_status 'Activepieces UI через TLS-туннель' 200 "$RFA_AP_TUNNEL_ORIGIN/" "${ap_tls[@]}"
+probe_status 'ERPNext ping через HTTP edge' 200 "$RFA_EDGE_PROBE_ORIGIN/api/method/ping" "${edge_http[@]}"
+for path in /api/v1/health /api/v1/flags; do
+  probe_status "HTTP edge: Activepieces $path не опубликован" 404 "$RFA_EDGE_PROBE_ORIGIN$path" "${edge_http[@]}"
 done
-[ "$caddy_ports" = yes ] || bad 'нет опубликованных портов Caddy'
-[ "$failures" -ne "$before_ports" ] || ok 'публикует только Caddy'
+
+printf 'Флоу Activepieces и вебхук Telegram:\n'
+bash scripts/telegram-webhook.sh check || bad 'проверка флоу, маршрута webhook или регистрации Telegram'
 
 printf '\n'
 if [ "$failures" -eq 0 ]; then

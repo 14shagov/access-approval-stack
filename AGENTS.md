@@ -11,34 +11,30 @@ ERPNext — источник истины для заявок, решений и
 
 - Закрепляйте версии образов и указывайте их источники. Не используйте `latest`;
   выбирайте релизы не моложе 14 дней либо указывайте причину исключения при изменении версии.
-- `STACK_MODE` задаёт размещение, `TLS_MODE` — независимо режим HTTPS. В одном
-  списке `include.path` Compose применяет обычный merge, оверрайд идёт последним.
-- Внешние origins и `FRAPPE_SITE_NAME_HEADER` согласованы между Compose, Caddy и
-  резолвером `scripts/stack-config.sh`. `ERPNEXT_SITE_NAME` — внутреннее имя сайта.
-- В режиме `proxy` Caddy принимает закрытый HTTP от заданного TCP-соседа;
-  сохраняйте исходный `Host` и передавайте `X-Forwarded-Proto: https`.
+- Единственная конфигурация размещения — `profiles/gateway.yaml`. В списке
+  `include.path` Compose применяет обычный merge, оверрайд идёт последним.
+- `ERP_ORIGIN` — публичный HTTPS-origin и значение ERPNext `host_name`, не URL
+  туннеля. `ERPNEXT_SITE_NAME` — внутреннее имя сайта для `FRAPPE_SITE_NAME_HEADER`.
+- На закрытом HTTP-входе от шлюза сохраняйте `Host`, выставляйте
+  `X-Forwarded-Proto: https` и направляйте в Activepieces только `/api/v1/webhooks/*`.
+  Внутренний TLS для интерфейса Activepieces публикуется только на loopback ВМ.
 
 ## Команды и проверки
 
 ```bash
+bash scripts/preflight.sh
+docker compose config -q
 bash scripts/bootstrap.sh
 bash scripts/smoke.sh
-bash scripts/preflight.sh
-bash scripts/check-public.sh "$ERP_HTTPS_URL" "$AP_HTTPS_URL"
-docker compose config -q
-docker compose build backend
-docker compose up -d
-docker compose exec -T backend bench --site "$ERPNEXT_SITE_NAME" migrate
+bash scripts/check-public.sh "$ERP_ORIGIN"
 ```
 
 - Скрипты выполняются в Bash; на Windows — в Git Bash или WSL.
-- При изменении конфигурации проверяйте `docker compose config -q` для обоих
-  размещений и каждого TLS-профиля с соответствующими входами. Проверяйте
-  синтаксис каждого Bash-скрипта и выполняйте `smoke` на целевом тестовом стеке.
+- Проверяйте синтаксис Bash-скриптов. Проверки `docker compose config -q` и
+  `smoke` выполняются с конфигурацией целевой ВМ, если разрешён запуск стека.
 - Серверные тесты: `bench --site test.local run-tests --app rfa_access` на отдельном
   сайте; включите `allow_tests` на время прогона и затем верните `false`.
-  Форму, список и рабочий стол проверяйте через отдельный
-  [браузерный стенд](tests/browser/README.md).
+  Форму, список и рабочий стол проверяйте вручную на целевом стенде.
 - Безопасная остановка — `docker compose stop` или `docker compose down` без `-v`.
   `bash scripts/backup.sh` не копирует `.env`; `bash scripts/reset-demo.sh` по
   умолчанию только считает записи.
@@ -60,6 +56,9 @@ docker compose exec -T backend bench --site "$ERPNEXT_SITE_NAME" migrate
   активная привязка, а не параметры сообщения. Приглашения и привязки доступны
   для чтения только System Manager. Учитывайте, что лимит ошибок привязки в Redis
   сбрасывается при перезапуске и не является данными учёта.
+- Счётчик `/whoami` и `/pending` фильтруют `Pending` по `approver` из привязки.
+  Обычная и догоняющая отправки используют один захват доставки на заявку и чат
+  и одну регистрацию карточки; `/pending` — ответ на команду, а не повтор доставки.
 - Права `Custom DocPerm` заменяют стандартные права Project/Task целиком. При
   настройке прав просмотра сохраняйте стандартные строки из метаданных.
 

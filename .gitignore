@@ -1,4 +1,5 @@
-# Секреты и локальная конфигурация
+# Секреты и конфигурация стенда
+/docs/private-md/
 .env
 .env.*
 !.env.example
@@ -18,6 +19,7 @@ backups/
 logs/
 tmp/
 .cache/
+node_modules/
 __pycache__/
 *.pyc
 

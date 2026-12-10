@@ -20,50 +20,6 @@ finish() {
   exit "$((failures > 0))"
 }
 
-# Одно сравнимое представление для bind из .env, ss и Docker.
-normalize_ipv6() {
-  local input="$1" left="$1" right='' condensed=0 group word canonical='' count
-  local -a before=() after=()
-  [[ "$input" == *:* && "$input" =~ ^[[:xdigit:]:]+$ ]] || return 1
-  if [[ "$input" == *::* ]]; then
-    left="${input%%::*}" right="${input#*::}" condensed=1
-  fi
-  [[ "$left" != :* && "$left" != *: && "$right" != :* && "$right" != *: && "$right" != *::* ]] || return 1
-  IFS=: read -ra before <<< "$left"
-  IFS=: read -ra after <<< "$right"
-  count=$((${#before[@]} + ${#after[@]}))
-  (( (condensed && count < 8) || (!condensed && count == 8) )) || return 1
-  while (( count < 8 )); do before+=(0); count=$((count + 1)); done
-  for group in "${before[@]}" "${after[@]}"; do
-    [[ "$group" =~ ^[[:xdigit:]]{1,4}$ ]] || return 1
-    printf -v word '%x' "$((16#$group))"
-    canonical+="${canonical:+:}$word"
-  done
-  if [[ "$canonical" == '0:0:0:0:0:0:0:0' ]]; then canonical=::; fi
-  printf '%s' "$canonical"
-}
-is_ipv6() { normalize_ipv6 "$1" >/dev/null; }
-
-is_ipv4() {
-  local part
-  local -a parts
-  [[ "$1" =~ ^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$ ]] || return 1
-  IFS=. read -ra parts <<< "$1"
-  for part in "${parts[@]}"; do (( part <= 255 )) || return 1; done
-}
-
-is_trusted_host() {
-  local addr="${1%%/*}"
-  wildcard "$(normalize_addr "$addr")" && return 1
-  if is_ipv4 "$addr"; then
-    [[ "$1" == "$addr" || "$1" == "$addr/32" ]]
-  elif is_ipv6 "$addr"; then
-    [[ "$1" == "$addr" || "$1" == "$addr/128" ]]
-  else
-    return 1
-  fi
-}
-
 check_dns() {
   if getent ahosts "$2" >/dev/null 2>&1; then
     row PASS "DNS $1" 'имя разрешается на хосте'
@@ -84,8 +40,8 @@ check_disk() {
 
 check_https() {
   local code
-  if code="$(curl -q -sS --proto '=https' --connect-timeout 5 --max-time 10 \
-    -o /dev/null -w '%{http_code}' "$2" 2>/dev/null)" &&
+  if code="$(curl -q -sS --proto '=https' --globoff --connect-timeout 5 --max-time 10 \
+    -o /dev/null -w '%{http_code}' -- "$2" 2>/dev/null)" &&
     { [[ "$code" =~ ^[23][0-9]{2}$ ]] || [[ "$3" == registry && "$code" == 401 ]]; }; then
     row PASS "$1" "HTTPS доступен (HTTP $code)"
   else
@@ -95,10 +51,10 @@ check_https() {
 }
 
 wildcard() { [[ "$1" == '*' || "$1" == 0.0.0.0 || "$1" == :: ]]; }
-normalize_addr() { local addr="${1#[}"; addr="${addr%]}"; normalize_ipv6 "$addr" || printf '%s' "$addr"; }
+normalize_addr() { local addr="${1#[}"; addr="${addr%]}"; rfa_normalize_bind "$addr" || printf '%s' "$addr"; }
 bind_conflicts() {
-  [[ -z "$1" || "$1" == '*' || "$2" == '*' || "$1" == "$2" || "$2" == :: ]] ||
-    [[ "$2" == 0.0.0.0 && "$1" != *:* ]]
+  [[ "$1" == "$2" || "$1" == '*' || "$2" == '*' || "$1" == :: || "$2" == :: ||
+    ( "$1" == 0.0.0.0 && "$2" != *:* ) || ( "$2" == 0.0.0.0 && "$1" != *:* ) ]]
 }
 
 docker_socket_owner() {
@@ -113,17 +69,10 @@ docker_socket_owner() {
 }
 
 check_ports() {
-  local sockets containers mapping='' caddy='' port wanted name bind addr owner id proto mapped overlap=0 foreign owned
-  local -a ids=() own_addrs=() ports=(80 443 8443)
-  local -A required=() names=([80]='TCP 80' [443]='TCP 443' [8443]='TCP 8443')
-  if [[ "$tls" == proxy ]]; then
-    required[$proxy_port]="$proxy_bind"
-    if [[ ! -v names[$proxy_port] ]]; then ports+=("$proxy_port"); names[$proxy_port]='TCP PROXY_HTTP_PORT'; fi
-  else
-    for port in 80 "$erp_port" "$ap_port"; do required[$port]='*'; done
-    if [[ ! -v names[$erp_port] ]]; then ports+=("$erp_port"); names[$erp_port]='TCP ERP_PORT'; fi
-    if [[ ! -v names[$ap_port] ]]; then ports+=("$ap_port"); names[$ap_port]='TCP AP_PORT'; fi
-  fi
+  local sockets containers mapping='' caddy='' port wanted name bind addr owner id proto mapped foreign owned
+  local -a ids=() own_addrs=() ports=("$RFA_EDGE_HTTP_PORT" "$RFA_ERP_TUNNEL_PORT" "$RFA_AP_TUNNEL_PORT")
+  local -A required=(["$RFA_EDGE_HTTP_PORT"]="$RFA_EDGE_BIND_ADDRESS" ["$RFA_ERP_TUNNEL_PORT"]=127.0.0.1 ["$RFA_AP_TUNNEL_PORT"]=127.0.0.1)
+  local -A names=(["$RFA_EDGE_HTTP_PORT"]='TCP edge HTTP' ["$RFA_ERP_TUNNEL_PORT"]='TCP ERP-туннель' ["$RFA_AP_TUNNEL_PORT"]='TCP AP-туннель')
 
   if ! sockets="$(ss -H -ltnp 2>/dev/null)"; then
     row FAIL 'TCP-порты' 'не удалось получить слушающие сокеты (нужен ss из iproute2)'
@@ -155,14 +104,13 @@ check_ports() {
   fi
 
   for port in "${ports[@]}"; do
-    wanted="${required[$port]:-}" name="${names[$port]}"
-    own_addrs=() overlap=0 foreign=0 owned=0
+    wanted="${required[$port]}" name="${names[$port]}"
+    own_addrs=() foreign=0 owned=0
     while read -r id proto addr mapped; do
       [[ "$proto" == */tcp && "$mapped" == "$port" ]] || continue
       addr="$(normalize_addr "$addr")"
       if [[ "$id" == "$caddy" && -n "$caddy" ]]; then own_addrs+=("$addr"); fi
       if bind_conflicts "$wanted" "$addr"; then
-        overlap=1
         if [[ "$id" == "$caddy" && -n "$caddy" ]]; then owned=1; else foreign=1; fi
       fi
     done <<< "$mapping"
@@ -171,7 +119,6 @@ check_ports() {
       [[ "$bind" == *:* && "${bind##*:}" == "$port" ]] || continue
       addr="$(normalize_addr "${bind%:*}")"
       bind_conflicts "$wanted" "$addr" || continue
-      overlap=1
       for mapped in "${own_addrs[@]}"; do
         if { [[ "$addr" == "$mapped" ]] || { [[ "$addr" == '*' ]] && wildcard "$mapped"; }; } && docker_socket_owner "$owner"; then
           continue 2
@@ -180,13 +127,10 @@ check_ports() {
       foreign=1
     done <<< "$sockets"
 
-    if [[ -z "$wanted" ]]; then
-      if (( overlap )); then row WARN "$name" 'занят, но для этого режима не требуется'
-      else row PASS "$name" 'свободен, но для этого режима не требуется'; fi
-    elif (( foreign )); then
+    if (( foreign )); then
       row FAIL "$name" 'необходимый bind занят вне Caddy этого Compose-проекта'
     elif (( owned )); then
-      row PASS "$name" 'фактически опубликован Caddy этого Compose-проекта'
+      row PASS "$name" 'пересекающийся bind занят только Caddy этого Compose-проекта'
     else
       row PASS "$name" 'конфликтов на требуемом bind не найдено'
     fi
@@ -216,36 +160,12 @@ if [[ ! -r "$ROOT/scripts/stack-config.sh" ]] || ! . "$ROOT/scripts/stack-config
   row FAIL 'Конфигурация VM' 'не удалось подключить scripts/stack-config.sh'; finish
 fi
 if ! rfa_resolve_endpoints "$ROOT/.env"; then
-  row FAIL 'Конфигурация VM' 'исправьте параметры режима, имён и портов'; finish
+  row FAIL 'Конфигурация VM' 'исправьте ERP_ORIGIN, имя сайта или параметры публикации'; finish
 fi
-if [[ "$RFA_MODE" != vm ]]; then row FAIL 'STACK_MODE' 'укажите vm'; finish; fi
-
-tls="$RFA_TLS" erp_host="$RFA_ERP_HOST" ap_host="$RFA_AP_HOST"
-erp_port="$RFA_ERP_PORT" ap_port="$RFA_AP_PORT"
-config_ok=1
-if [[ "$tls" == acme ]]; then
-  email="$(rfa_config_value ACME_EMAIL "$ROOT/.env")" ca="$(rfa_config_value ACME_CA "$ROOT/.env")"
-  if [[ ! "$email" =~ ^[^[:space:]@]+@[^[:space:]@]+$ ]]; then
-    row FAIL 'ACME_EMAIL' 'нужен контактный e-mail в режиме acme'; config_ok=0
-  fi
-  if [[ -n "$ca" && ! "$ca" =~ ^https://[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]+)?(/[^[:space:]?#@]*)?$ ]]; then
-    row FAIL 'ACME_CA' 'нужен HTTPS URL каталога ACME без userinfo/query'; config_ok=0
-  fi
-elif [[ "$tls" == proxy ]]; then
-  proxy_bind="$RFA_EDGE_BIND_ADDRESS" proxy_port="$EDGE_HTTP_PORT"
-  if ! is_trusted_host "$RFA_PROXY_TRUSTED_CIDR"; then
-    row FAIL 'PROXY_TRUSTED_CIDR' 'укажите один IP шлюза (/32 для IPv4, /128 для IPv6)'; config_ok=0
-  fi
-  if ! is_ipv4 "$proxy_bind" && ! is_ipv6 "$proxy_bind"; then
-    row FAIL 'PROXY_BIND_ADDRESS' 'нужен конкретный IP для bind, не wildcard'; config_ok=0
-  else
-    proxy_bind="$(normalize_addr "$proxy_bind")"
-    if wildcard "$proxy_bind"; then
-      row FAIL 'PROXY_BIND_ADDRESS' 'нужен конкретный IP для bind, не wildcard'; config_ok=0
-    fi
-  fi
+row PASS 'Конфигурация VM' 'обязательные параметры заданы'
+if wildcard "$RFA_EDGE_BIND_ADDRESS"; then
+  row WARN 'HTTP edge' 'bind на всех интерфейсах; ограничьте прямой вход в сети или на ВМ'
 fi
-if (( config_ok )); then row PASS 'Конфигурация VM' 'обязательные параметры заданы'; fi
 
 docker_ready=0 docker_root=''
 if command -v docker >/dev/null 2>&1; then
@@ -302,14 +222,18 @@ case "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" in
   *) row WARN 'Синхронизация часов' 'не удалось проверить NTP; подтвердите синхронизацию вручную' ;;
 esac
 
-if (( config_ok )); then
-  check_ports
-  check_dns ERP_HOST "$erp_host"
-  check_dns AP_HOST "$ap_host"
-fi
+check_ports
+check_dns ERP_ORIGIN "$RFA_ERP_PUBLIC_HOST"
 check_https 'Docker Hub' https://registry-1.docker.io/v2/ registry FAIL
 check_https 'GHCR' https://ghcr.io/v2/ registry FAIL
 check_https 'GitHub' https://github.com/ web FAIL
 check_https 'npm registry' https://registry.npmjs.org/ web FAIL
-check_https 'api.telegram.org' https://api.telegram.org/ web WARN
+api_base="$(rfa_config_value TELEGRAM_CONTROL_API_BASE "$ROOT/.env")"
+api_base="${api_base:-$(rfa_config_value TELEGRAM_API_BASE "$ROOT/.env")}"
+api_base="${api_base:-https://api.telegram.org/}"
+if [[ "$api_base" == https://* ]]; then
+  check_https 'Telegram Bot API' "$api_base" web WARN
+else
+  row WARN 'Telegram Bot API' 'HTTPS-проверка пропущена: задан иной протокол'
+fi
 finish

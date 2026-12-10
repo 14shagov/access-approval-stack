@@ -15,21 +15,18 @@ ERPNext хранит заявки, решения и историю. Activepiece
 
 ## Размещение и HTTPS
 
-`STACK_MODE` выбирает размещение независимо от `TLS_MODE`:
+Публичный TLS завершает внешний HTTPS-шлюз. Он передаёт запросы с исходным `Host`
+по закрытому HTTP на Caddy. Caddy принудительно выставляет `X-Forwarded-Proto: https`:
+только `/api/v1/webhooks/*` обслуживает Activepieces, все остальные пути — ERPNext.
+Для шлюзового порта по умолчанию используется loopback. Если шлюз подключается
+извне и порт публикуется на всех интерфейсах ВМ, ограничьте доступ к нему на
+уровне сети или хоста: напрямую обращаться к нему должен только шлюз.
 
-- `local` — по умолчанию; порты доступны только на loopback.
-- `vm` — нужны `ERP_HOST` и `AP_HOST` без схемы, порта и пути. Для двух имён
-  можно использовать один HTTPS-порт; для одного имени нужны разные `ERP_PORT`
-  и `AP_PORT`. `ERPNEXT_SITE_NAME` — внутреннее имя сайта, не публичный адрес.
-
-| `TLS_MODE` | Подключение | Настройки и условия |
-|---|---|---|
-| `internal` | TLS завершает Caddy с собственным CA | Для строгой проверки TLS клиенту нужен корневой сертификат этого CA |
-| `acme` | TLS завершает Caddy с Let's Encrypt | Публичный DNS, доступ к Caddy на 80/443, хотя бы один HTTPS-адрес на 443; переменные `ACME_EMAIL` и `ACME_CA` (сначала staging, затем production) |
-| `proxy` | TLS завершает отдельный HTTPS-шлюз | Закрытый HTTP от шлюза до Caddy; `PROXY_BIND_ADDRESS`, `PROXY_HTTP_PORT`, `PROXY_TRUSTED_CIDR`. Шлюз сохраняет исходный `Host` с нестандартным портом и передаёт `X-Forwarded-Proto: https` |
-
-Не публикуйте внутренний порт режима `proxy` для клиентов. MariaDB, PostgreSQL и
-Redis доступны только в сети Compose.
+Интерфейс Activepieces не публикуется через шлюз. Для него (и для отдельного
+административного входа ERPNext) Caddy использует внутренний TLS на loopback-портах
+ВМ. Подключайтесь через SSH-переадресацию и доверяйте корневому сертификату Caddy
+в клиенте, который используется для туннеля. MariaDB, PostgreSQL и Redis доступны
+только в сети Compose.
 
 ## Настройка и запуск
 
@@ -37,12 +34,13 @@ Redis доступны только в сети Compose.
 test -e .env || cp .env.example .env
 ```
 
-Заполните параметры нужного режима по шаблону. Для локального запуска достаточно
-настроек по умолчанию. Помимо адресов и TLS, основные переменные:
+Заполните параметры по шаблону. Не заменяйте рабочий `.env` при обновлении.
 
 | Назначение | Имена |
 |---|---|
-| Сайт ERPNext и локальные порты | `ERPNEXT_SITE_NAME`, `RFA_TIMEZONE`, `LOCAL_HTTP_PORT`, `LOCAL_HTTPS_PORT`, `LOCAL_AP_HTTPS_PORT` |
+| ERPNext | `ERP_ORIGIN` — публичный HTTPS-origin без пути; `ERPNEXT_SITE_NAME` — внутреннее имя сайта; `RFA_TIMEZONE` — часовой пояс |
+| Закрытый вход от шлюза | `PROXY_BIND_ADDRESS`, `PROXY_HTTP_PORT` |
+| TLS за SSH | `ERP_TUNNEL_HTTPS_PORT`, `AP_TUNNEL_HTTPS_PORT` — порты на loopback ВМ |
 | База и администратор ERPNext | `DB_PASSWORD`, `ADMIN_PASSWORD` |
 | Activepieces | `AP_ADMIN_EMAIL`, `AP_ADMIN_PASSWORD`, `AP_POSTGRES_PASSWORD`, `AP_ENCRYPTION_KEY`, `AP_JWT_SECRET` |
 | Интеграция | `ERP_API_KEY`, `ERP_API_SECRET`, `RFA_WEBHOOK_SECRET`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET`, `TELEGRAM_WEBHOOK_BASE_URL` |
@@ -58,38 +56,36 @@ test -e .env || cp .env.example .env
 bash scripts/preflight.sh && bash scripts/bootstrap.sh && bash scripts/smoke.sh
 ```
 
-В режиме `local` запускайте `bootstrap.sh` и `smoke.sh` без `preflight.sh`.
 Первый запуск с загрузкой образов и созданием сайта обычно занимает **25–30 минут**;
-на медленной сети может занять больше. В конце `bootstrap` показывает оба адреса
-и логины. Пароли берутся из `.env`. Ещё раз проверьте внешний вход с компьютера
-клиента, указав два HTTPS-адреса:
+на медленной сети может занять больше. `bootstrap` использует `ERP_ORIGIN` для
+`host_name` сайта, а не адрес SSH-туннеля. Пароли берутся из `.env`. Проверьте
+внешний вход с компьютера клиента, задав `ERP_ORIGIN` тем же адресом, что на ВМ:
 
 ```bash
-bash scripts/check-public.sh "$ERP_HTTPS_URL" "$AP_HTTPS_URL"
+bash scripts/check-public.sh "$ERP_ORIGIN"
 ```
 
-Задайте `ERP_HTTPS_URL` и `AP_HTTPS_URL` адресами из вывода `bootstrap`, без пути и
-без параметров запроса. Для `internal` скопируйте корневой сертификат с хоста стека:
+Ожидаются действительный TLS-сертификат, доступный API ERPNext, отклонение
+вебхука без секрета и отсутствие публичного интерфейса Activepieces. Корневой
+сертификат внутреннего TLS нужен только для адресов SSH-туннелей. Чтобы получить
+его, выполните на ВМ и передайте клиенту только этот сертификат по доверенному каналу:
 
 ```bash
 mkdir -p caddy/certs
 MSYS_NO_PATHCONV=1 docker compose cp caddy:/data/caddy/pki/authorities/local/root.crt caddy/certs/local-root.crt
 ```
 
-Передайте клиенту только этот сертификат по доверенному каналу. На клиенте укажите
-путь к нему через `CURL_CA_BUNDLE` при запуске `check-public`, который проверяет
-сертификат и доступность API обоих сервисов.
-
 ## Структура
 
 | Путь | Содержимое |
 |---|---|
-| `docker-compose.yml`, `profiles/` | Компоновка стека, профили размещения и TLS |
+| `docker-compose.yml`, `profiles/gateway.yaml` | Компоновка стека и публикация портов Caddy |
 | `erpnext/` | Compose ERPNext и сборка образа с приложением |
-| `activepieces/`, `caddy/` | Автоматизация и входной HTTPS-маршрутизатор |
+| `activepieces/`, `caddy/` | Автоматизация и маршрутизация от шлюза и SSH-туннелей |
 | `apps/rfa_access/` | Заявки, роли, серверное решение, история и отчёт |
 | `flows/` | Два флоу: уведомление о заявке, команды и решения Telegram |
-| `scripts/`, `tests/` | Запуск, диагностика, резервное копирование и тесты |
+| `scripts/` | Запуск, диагностика и обслуживающие команды |
+| `apps/rfa_access/rfa_access/tests/` | Серверные тесты приложения для отдельного сайта |
 
 Компоненты закреплены по версиям: [frappe_docker v4.3.0](https://github.com/frappe/frappe_docker/tree/v4.3.0),
 ERPNext v16.60.0, [Activepieces 0.93.0](https://github.com/activepieces/activepieces/tree/0.93.0)
@@ -109,5 +105,4 @@ ERPNext v16.60.0, [Activepieces 0.93.0](https://github.com/activepieces/activepi
 
 Не помещайте секреты в Git и журналы. Доступ к редактору, версиям и журналам
 запусков Activepieces предоставляйте только доверенным операторам: входные поля
-вебхуков и заголовки могут содержать секреты. [Сценарии браузерных тестов](tests/browser/README.md)
-запускаются на отдельном Compose-проекте.
+вебхуков и заголовки могут содержать секреты.

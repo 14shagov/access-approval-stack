@@ -90,7 +90,7 @@ def published_flows(project, token, names):
     return result
 
 
-def main(action, expected_id, probe):
+def main(action, expected_id):
     password = os.environ.get("AP_ADMIN_PASSWORD", "")
     if not password:
         raise SystemExit("Не задан AP_ADMIN_PASSWORD")
@@ -108,20 +108,21 @@ def main(action, expected_id, probe):
     if expected_id and flow_id != expected_id:
         raise SystemExit("Activepieces: указанный ID не соответствует опубликованному флоу B")
 
-    if probe == "yes":
-        secret = os.environ["TELEGRAM_WEBHOOK_SECRET"]
-        settings = flow["version"]["trigger"]["settings"]
-        config = settings.get("input") or {}
-        fields = config.get("authFields") or {}
-        value, name = fields.get("headerValue"), fields.get("headerName")
-        if (
-            settings.get("pieceName") != "@activepieces/piece-webhook"
-            or settings.get("triggerName") != "catch_webhook" or config.get("authType") != "header"
-            or not isinstance(name, str) or name.lower() != HEADER.lower()
-            or not isinstance(value, str) or not hmac.compare_digest(value.encode(), secret.encode())
-        ):
-            raise SystemExit("Activepieces: заголовок опубликованного флоу B не совпадает с настройками; запустите bootstrap")
+    secret = os.environ["TELEGRAM_WEBHOOK_SECRET"]
+    settings = flow["version"]["trigger"]["settings"]
+    config = settings.get("input") or {}
+    fields = config.get("authFields") or {}
+    value, name = fields.get("headerValue"), fields.get("headerName")
+    if (
+        settings.get("pieceName") != "@activepieces/piece-webhook"
+        or settings.get("triggerName") != "catch_webhook" or config.get("authType") != "header"
+        or not isinstance(name, str) or name.lower() != HEADER.lower()
+        or not isinstance(value, str) or not hmac.compare_digest(value.encode(), secret.encode())
+    ):
+        raise SystemExit("Activepieces: заголовок опубликованного флоу B не совпадает с настройками; запустите bootstrap")
 
+    if action == "set":
+        # В check этот безопасный запрос идёт через HTTP edge, а не напрямую.
         # Update без message/callback_query не меняет заявку и не отправляет
         # сообщения. HTTP 200 означает постановку в очередь, а не авторизацию.
         request(
