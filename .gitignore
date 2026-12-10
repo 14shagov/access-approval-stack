@@ -1,0 +1,28 @@
+# Секреты и локальная конфигурация
+.env
+.env.*
+!.env.example
+
+# Данные, тома, сертификаты, бэкапы
+data/
+caddy/data/
+caddy/config/
+caddy/certs/
+sites/
+backups/
+*.sql
+*.dump
+
+# Логи и мусор
+*.log
+logs/
+tmp/
+.cache/
+__pycache__/
+*.pyc
+
+# Редакторы и ОС
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

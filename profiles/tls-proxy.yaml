@@ -1,0 +1,10 @@
+# Внешний шлюз завершает TLS. Caddy публикует только HTTP к шлюзу.
+services:
+  caddy:
+    ports:
+      - host_ip: ${PROXY_BIND_ADDRESS:-127.0.0.1}
+        published: "${PROXY_HTTP_PORT:-${RFA_DEFAULT_HTTP_PORT}}"
+        target: 80
+        protocol: tcp
+    environment:
+      PROXY_TRUSTED_CIDR: ${PROXY_TRUSTED_CIDR:?для TLS_MODE=proxy задайте IP прямого шлюза}

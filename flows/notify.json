@@ -1,0 +1,68 @@
+{
+  "displayName": "RFA · ERPNext → Telegram: уведомление",
+  "schemaVersion": "28",
+  "notes": [
+    {
+      "id": "rfa-notify-trigger",
+      "content": "**Источник событий**\n\nERPNext отправляет событие после создания заявки. Состав, права и статус заявки хранятся в ERPNext.",
+      "ownerId": null,
+      "color": "blue",
+      "position": {"x": 400, "y": 0},
+      "size": {"width": 330, "height": 138},
+      "createdAt": "2026-12-09T12:33:34.000Z",
+      "updatedAt": "2026-12-09T12:33:34.000Z"
+    },
+    {
+      "id": "rfa-notify-delivery",
+      "content": "**Доставка по чатам**\n\nПодготовка → проверка реестра → отправка и запись ID сообщений. Сбой доставки в один чат не останавливает остальные.",
+      "ownerId": null,
+      "color": "green",
+      "position": {"x": 400, "y": 164},
+      "size": {"width": 330, "height": 152},
+      "createdAt": "2026-12-09T12:33:34.000Z",
+      "updatedAt": "2026-12-09T12:33:34.000Z"
+    }
+  ],
+  "trigger": {
+    "name": "trigger",
+    "valid": true,
+    "displayName": "Принять событие ERPNext",
+    "type": "PIECE_TRIGGER",
+    "lastUpdatedDate": "2026-12-06T16:55:20.000Z",
+    "settings": {
+      "pieceName": "@activepieces/piece-webhook",
+      "pieceVersion": "0.1.45",
+      "triggerName": "catch_webhook",
+      "input": {
+        "authType": "header",
+        "authFields": {
+          "headerName": "X-Rfa-Webhook-Secret",
+          "headerValue": "__RFA_WEBHOOK_SECRET__"
+        }
+      },
+      "propertySettings": {}
+    },
+    "nextAction": {
+      "name": "step_1",
+      "valid": true,
+      "displayName": "Найти адресатов и доставить карточки",
+      "type": "CODE",
+      "lastUpdatedDate": "2026-12-06T16:55:20.000Z",
+      "settings": {
+        "sourceCode": {
+          "code": "export const code = async (inputs) => {\n  const { erp_base, erp_key, erp_secret, tg_base, tg_token, raw } = inputs;\n\n  let request_name = '';\n  try {\n    const parsed = JSON.parse(raw || '{}');\n    request_name = parsed.name || '';\n  } catch (e) {\n    return { ok: false, reason: 'bad_json' };\n  }\n\n  const erpHeaders = {\n    'Content-Type': 'application/json',\n    Authorization: `token ${erp_key}:${erp_secret}`,\n  };\n  const tgUrl = (method) => `${tg_base}/bot${tg_token}/${method}`;\n\n  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));\n\n  const callErp = async (method, payload) => {\n    let lastError = 'unknown';\n    for (let attempt = 1; attempt <= 3; attempt++) {\n      try {\n        const response = await fetch(`${erp_base}/api/method/rfa_access.api.${method}`, {\n          method: 'POST',\n          headers: erpHeaders,\n          body: JSON.stringify(payload),\n        });\n        const text = await response.text();\n        let data = {};\n        try { data = JSON.parse(text); } catch (e) { data = {}; }\n        if (response.status >= 500) {\n          lastError = `http_${response.status}`;\n        } else {\n          return { ok: response.ok, status: response.status, data: data.message ?? data };\n        }\n      } catch (error) {\n        lastError = 'network';\n      }\n      if (attempt < 3) await sleep(attempt === 1 ? 800 : 2500);\n    }\n    return { ok: false, status: 0, data: {}, error: lastError };\n  };\n\n  const callTg = async (method, payload, attempts = 2) => {\n    for (let attempt = 1; attempt <= attempts; attempt++) {\n      try {\n        const response = await fetch(tgUrl(method), {\n          method: 'POST',\n          headers: { 'Content-Type': 'application/json' },\n          body: JSON.stringify(payload),\n        });\n        const data = await response.json().catch(() => ({}));\n        if (!data.ok && data.error_code === 429 && attempt < attempts) {\n          const wait = Number(data.parameters && data.parameters.retry_after ? data.parameters.retry_after : 1);\n          await sleep(Math.min(wait, 5) * 1000);\n          continue;\n        }\n        return data;\n      } catch (error) {\n        if (attempt === attempts) return { ok: false, error_code: 0, description: 'network' };\n        await sleep(500);\n      }\n    }\n    return { ok: false, error_code: 0, description: 'network' };\n  };\n\n  if (!request_name) return { ok: false, reason: 'no_request_name' };\n\n  const prepared = await callErp('prepare_notification', { name: request_name });\n  if (!prepared.ok) {\n    return { ok: false, reason: 'prepare_failed', error: prepared.error || 'bad_response' };\n  }\n\n  const chatIds = (prepared.data && prepared.data.chat_ids) || [];\n  const message = (prepared.data && prepared.data.message) || {};\n  if (!chatIds.length) return { ok: true, sent: 0, skipped: 0, failed: 0, reason: 'no_recipients' };\n\n  const existing = await callErp('get_telegram_messages', { name: request_name });\n  const already = new Set(\n    (((existing.data && existing.data.messages) || []).map((row) => String(row.chat_id)))\n  );\n\n  const escapeHtml = (value) =>\n    String(value ?? '').replace(/[&<>\"]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;' }[ch]));\n\n  const services = (message.services || []).map(escapeHtml).join(', ');\n  const text =\n    `<b>Заявка ${escapeHtml(message.name)}</b>\\n` +\n    `Сотрудник: ${escapeHtml(message.employee)}\\n` +\n    `Сервисы: ${services}\\n` +\n    `Доступ до: ${escapeHtml(message.valid_until)}\\n` +\n    `Автор: ${escapeHtml(message.author)}`;\n\n  const replyMarkup = {\n    inline_keyboard: [[\n      { text: 'Согласовать', callback_data: `d:${message.name}:a` },\n      { text: 'Отклонить', callback_data: `d:${message.name}:r` },\n    ]],\n  };\n\n  let sent = 0;\n  let skipped = 0;\n  const failed = [];\n\n  for (const chatId of chatIds) {\n    if (already.has(String(chatId))) { skipped++; continue; }\n    const result = await callTg('sendMessage', {\n      chat_id: chatId,\n      text,\n      parse_mode: 'HTML',\n      reply_markup: replyMarkup,\n    });\n    if (result && result.ok) {\n      sent++;\n      await callErp('register_telegram_message', {\n        name: request_name,\n        chat_id: String(chatId),\n        message_id: String(result.result && result.result.message_id),\n      });\n    } else {\n      failed.push({ chat_id: String(chatId), error: (result && result.error_code) || 0 });\n    }\n  }\n\n  return { ok: true, sent, skipped, failed, total: chatIds.length };\n};\n",
+          "packageJson": "{}"
+        },
+        "input": {
+          "erp_base": "{{variables['ERP_BASE_URL']}}",
+          "erp_key": "{{variables['ERP_API_KEY']}}",
+          "erp_secret": "{{variables['ERP_API_SECRET']}}",
+          "tg_base": "{{variables['TELEGRAM_API_BASE']}}",
+          "tg_token": "{{variables['TELEGRAM_BOT_TOKEN']}}",
+          "raw": "{{trigger['output']['rawBody']}}"
+        }
+      },
+      "nextAction": null
+    }
+  }
+}

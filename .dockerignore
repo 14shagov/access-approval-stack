@@ -1,0 +1,17 @@
+# В контекст входят только входы COPY из ERPNext Dockerfile.
+**
+!apps/
+!apps/rfa_access/
+!apps/rfa_access/**
+!flows/
+!flows/notify.json
+!flows/dispatch.json
+!scripts/
+!scripts/ap_setup.py
+**/.git
+**/.env
+**/.env.*
+**/__pycache__
+**/*.pyc
+**/*.pyo
+**/.pytest_cache

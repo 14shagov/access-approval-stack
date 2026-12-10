@@ -1,0 +1,76 @@
+{
+ "actions": [],
+ "creation": "2026-12-05 10:00:00.000000",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "fallback_approver",
+  "webhook_section",
+  "notification_webhook_url",
+  "telegram_section",
+  "max_bind_attempts",
+  "bind_attempt_window_minutes"
+ ],
+ "fields": [
+  {
+   "description": "Используется, если по цепочке reports_to не нашёлся подходящий согласующий.",
+   "fieldname": "fallback_approver",
+   "fieldtype": "Link",
+   "label": "Резервный согласующий",
+   "options": "User"
+  },
+  {
+   "fieldname": "webhook_section",
+   "fieldtype": "Section Break",
+   "label": "Webhook в Activepieces"
+  },
+  {
+   "description": "Заполняется bootstrap при импорте флоу. По этому адресу ERPNext отправляет уведомление о новой заявке.",
+   "fieldname": "notification_webhook_url",
+   "fieldtype": "Small Text",
+   "label": "URL вебхука уведомлений",
+   "read_only": 1
+  },
+  {
+   "fieldname": "telegram_section",
+   "fieldtype": "Section Break",
+   "label": "Telegram"
+  },
+  {
+   "default": "5",
+   "description": "Сколько неудачных попыток привязки допускается за окно.",
+   "fieldname": "max_bind_attempts",
+   "fieldtype": "Int",
+   "label": "Попыток привязки за окно"
+  },
+  {
+   "default": "10",
+   "description": "Окно в минутах, за которое считаются неудачные попытки.",
+   "fieldname": "bind_attempt_window_minutes",
+   "fieldtype": "Int",
+   "label": "Окно попыток, минут"
+  }
+ ],
+ "index_web_pages_for_search": 0,
+ "issingle": 1,
+ "links": [],
+ "modified": "2026-12-05 10:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Access Request",
+ "name": "Access Request Settings",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "email": 1,
+   "print": 1,
+   "read": 1,
+   "role": "System Manager",
+   "share": 1,
+   "write": 1
+  }
+ ],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": []
+}

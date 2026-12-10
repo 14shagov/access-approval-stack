@@ -1,0 +1,17 @@
+# Корневой compose: подключает части стека через include.
+# Требуется Docker Compose >= 2.20 (include). Проверено на Compose v5.1.1.
+#
+# STACK_MODE выбирает значения по умолчанию, TLS_MODE — порты и Caddyfile.
+# Файлы в одном path сливаются обычным Compose merge (правки идут последними).
+include:
+  - path:
+      - erpnext/compose.yaml
+      - erpnext/overrides/compose.mariadb.yaml
+      - erpnext/overrides/compose.redis.yaml
+      - erpnext/compose.override.yaml
+  - path: activepieces/compose.yaml
+    env_file: profiles/${STACK_MODE:-local}.defaults
+  - path:
+      - caddy/compose.yaml
+      - profiles/tls-${TLS_MODE:-internal}.yaml
+    env_file: profiles/${STACK_MODE:-local}.defaults

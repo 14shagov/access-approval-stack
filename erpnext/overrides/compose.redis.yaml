@@ -1,0 +1,23 @@
+# Источник: github.com/frappe/frappe_docker, тег v4.3.0, файл overrides/compose.redis.yaml.
+# Изменение: образ закреплён на redis:8.6.8-alpine вместо плавающего 8.6-alpine.
+services:
+  configurator:
+    environment:
+      REDIS_CACHE: redis-cache:6379
+      REDIS_QUEUE: redis-queue:6379
+    depends_on:
+      - redis-cache
+      - redis-queue
+
+  redis-cache:
+    image: redis:8.6.8-alpine
+    restart: unless-stopped
+
+  redis-queue:
+    image: redis:8.6.8-alpine
+    restart: unless-stopped
+    volumes:
+      - redis-queue-data:/data
+
+volumes:
+  redis-queue-data:

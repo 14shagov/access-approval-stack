@@ -1,0 +1,68 @@
+{
+  "displayName": "RFA · Telegram → ERPNext: решения и команды",
+  "schemaVersion": "28",
+  "notes": [
+    {
+      "id": "rfa-dispatch-trigger",
+      "content": "**События Telegram**\n\nТриггер принимает команды и нажатия. Проверка прав и запись решения остаются в ERPNext.",
+      "ownerId": null,
+      "color": "blue",
+      "position": {"x": 400, "y": 0},
+      "size": {"width": 330, "height": 138},
+      "createdAt": "2026-12-09T12:33:34.000Z",
+      "updatedAt": "2026-12-09T12:33:34.000Z"
+    },
+    {
+      "id": "rfa-dispatch-routing",
+      "content": "**Нажатия и команды**\n\nКнопка → решение в ERPNext → ответ на нажатие → правка зарегистрированных сообщений. Привязка, профиль и отвязка — отдельная ветка.",
+      "ownerId": null,
+      "color": "green",
+      "position": {"x": 400, "y": 164},
+      "size": {"width": 330, "height": 164},
+      "createdAt": "2026-12-09T12:33:34.000Z",
+      "updatedAt": "2026-12-09T12:33:34.000Z"
+    }
+  ],
+  "trigger": {
+    "name": "trigger",
+    "valid": true,
+    "displayName": "Принять update Telegram",
+    "type": "PIECE_TRIGGER",
+    "lastUpdatedDate": "2026-12-06T16:55:20.000Z",
+    "settings": {
+      "pieceName": "@activepieces/piece-webhook",
+      "pieceVersion": "0.1.45",
+      "triggerName": "catch_webhook",
+      "input": {
+        "authType": "header",
+        "authFields": {
+          "headerName": "X-Telegram-Bot-Api-Secret-Token",
+          "headerValue": "__TELEGRAM_WEBHOOK_SECRET__"
+        }
+      },
+      "propertySettings": {}
+    },
+    "nextAction": {
+      "name": "step_1",
+      "valid": true,
+      "displayName": "Обработать нажатие или команду",
+      "type": "CODE",
+      "lastUpdatedDate": "2026-12-06T16:55:20.000Z",
+      "settings": {
+        "sourceCode": {
+          "code": "export const code = async (inputs) => {\n  const { tg_base, tg_token, erp_base, erp_key, erp_secret, raw } = inputs;\n\n  const erpHeaders = {\n    'Content-Type': 'application/json',\n    Authorization: `token ${erp_key}:${erp_secret}`,\n  };\n  const tgUrl = (method) => `${tg_base}/bot${tg_token}/${method}`;\n  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));\n\n  const callErp = async (method, payload) => {\n    let lastError = 'unknown';\n    for (let attempt = 1; attempt <= 3; attempt++) {\n      try {\n        const response = await fetch(`${erp_base}/api/method/rfa_access.api.${method}`, {\n          method: 'POST',\n          headers: erpHeaders,\n          body: JSON.stringify(payload),\n        });\n        const text = await response.text();\n        let data = {};\n        try { data = JSON.parse(text); } catch (e) { data = {}; }\n        if (response.status >= 500) {\n          lastError = `http_${response.status}`;\n        } else {\n          return { ok: response.ok, status: response.status, data: data.message ?? data };\n        }\n      } catch (error) {\n        lastError = 'network';\n      }\n      if (attempt < 3) await sleep(attempt === 1 ? 800 : 2500);\n    }\n    return { ok: false, status: 0, data: {}, error: lastError };\n  };\n\n  const callTg = async (method, payload) => {\n    try {\n      const response = await fetch(tgUrl(method), {\n        method: 'POST',\n        headers: { 'Content-Type': 'application/json' },\n        body: JSON.stringify(payload),\n      });\n      return await response.json().catch(() => ({ ok: false }));\n    } catch (error) {\n      return { ok: false, error_code: 0 };\n    }\n  };\n\n  const reply = async (chatId, text) => callTg('sendMessage', {\n    chat_id: chatId,\n    text,\n    parse_mode: 'HTML',\n  });\n\n  const errorInfo = (result) => {\n    const payload = (result && result.data) || {};\n    return {\n      type: payload.exc_type || (result && result.error) || 'unknown',\n      message: payload.exception || '',\n    };\n  };\n\n  const escapeHtml = (value) =>\n    String(value ?? '').replace(/[&<>\"]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;' }[ch]));\n\n  let update = {};\n  try { update = JSON.parse(raw || '{}'); } catch (e) { return { ok: false, reason: 'bad_json' }; }\n\n  if (update.callback_query) {\n    const query = update.callback_query;\n    const data = String(query.data || '');\n    const parts = data.split(':');\n    const valid = parts.length === 3 && parts[0] === 'd' && (parts[2] === 'a' || parts[2] === 'r');\n    const fromId = String((query.from && query.from.id) || '');\n\n    if (!valid) {\n      await callTg('answerCallbackQuery', { callback_query_id: query.id, text: 'Сообщение устарело.', show_alert: false });\n      return { ok: true, action: 'callback_invalid' };\n    }\n\n    const name = parts[1];\n    const decision = parts[2] === 'a' ? 'Approved' : 'Rejected';\n    const decided = await callErp('decide_access_request', {\n      name,\n      decision,\n      telegram_user_id: fromId,\n    });\n\n    const texts = {\n      applied: decision === 'Approved' ? 'Готово: согласовано.' : 'Готово: отклонено.',\n      already_applied: 'Это решение уже было применено.',\n      AccessRequestAlreadyDecided: 'Заявка уже обработана.',\n      AccessRequestSelfDecision: 'Нельзя решать по собственной заявке или по заявке на себя.',\n      AccessRequestNotApprover: 'Вы не назначены согласующим по этой заявке.',\n      AccessRequestNotBound: 'Telegram не привязан. Отправьте /start КОД.',\n      AccessRequestNotFound: 'Заявка не найдена.',\n      AccessRequestForbidden: 'Нет прав на решение.',\n    };\n\n    let answerText = 'Не удалось применить решение.';\n    let isError = false;\n    let applied = false;\n    let finalStatus = decision;\n    let decidedBody = {};\n\n    if (decided.status === 0) {\n      answerText = 'Сервис временно недоступен, нажмите ещё раз.';\n      isError = true;\n    } else if (decided.ok) {\n      decidedBody = decided.data || {};\n      const result = decidedBody.result || 'applied';\n      finalStatus = decidedBody.status || decision;\n      applied = result === 'applied' || result === 'already_applied';\n      answerText = texts[result] || answerText;\n      isError = result !== 'applied' && result !== 'already_applied';\n    } else {\n      const info = errorInfo(decided);\n      answerText = texts[info.type] || 'Не удалось применить решение.';\n      isError = true;\n    }\n\n    await callTg('answerCallbackQuery', {\n      callback_query_id: query.id,\n      text: answerText,\n      show_alert: isError,\n    });\n\n    let edited = 0;\n    let msgsOk = false;\n    let rowsCount = 0;\n    if (applied) {\n      const messages = await callErp('get_telegram_messages', { name });\n      msgsOk = !!(messages && messages.ok);\n      const rows = (messages.ok && messages.data && messages.data.messages) || [];\n      rowsCount = rows.length;\n      const label = finalStatus === 'Approved' ? 'Согласовано' : 'Отклонено';\n      const byName = decidedBody.decided_by_name || '';\n      const byEmail = decidedBody.decided_by || '';\n      const who = byName && byEmail && byName !== byEmail\n        ? `${byName} (${byEmail})`\n        : (byName || byEmail || '—');\n      const when = decidedBody.decided_at_display || decidedBody.decided_at || '—';\n      let details = '';\n      const summary = messages.ok && messages.data && messages.data.summary;\n      if (summary && summary.employee) {\n        const svcs = (summary.services || []).map(escapeHtml).join(', ');\n        details =\n          `Сотрудник: ${escapeHtml(summary.employee)}\\n` +\n          `Сервисы: ${svcs}\\n` +\n          `Доступ до: ${escapeHtml(summary.valid_until || '')}\\n`;\n      }\n      const finalText =\n        `<b>${label}</b>\\n` +\n        `Заявка: ${escapeHtml(name)}\\n` +\n        details +\n        `Кем: ${escapeHtml(who)}\\n` +\n        `Когда: ${escapeHtml(when)}`;\n      for (const row of rows) {\n        const edit = await callTg('editMessageText', {\n          chat_id: row.chat_id,\n          message_id: row.message_id,\n          text: finalText,\n          parse_mode: 'HTML',\n          reply_markup: { inline_keyboard: [] },\n        });\n        if (edit && edit.ok) edited++;\n      }\n    }\n\n    return { ok: true, action: 'callback', result: answerText, applied, edited, msgsOk, rows: rowsCount };\n  }\n\n  const message = update.message || {};\n  const chat = message.chat || {};\n  const text = String(message.text || '').trim();\n  const fromId = String((message.from && message.from.id) || '');\n  const userName = (message.from && message.from.username) || null;\n\n  if (chat.type !== 'private') {\n    return { ok: true, action: 'ignored_group' };\n  }\n\n  const send = async (body) => reply(chat.id, body);\n\n  if (text.startsWith('/start')) {\n    const code = text.split(/\\s+/).slice(1).join('').trim();\n    if (!code) {\n      await send('Отправьте /start КОД — код выдаёт администратор.');\n      return { ok: true, action: 'start_hint' };\n    }\n    const bound = await callErp('telegram_bind', {\n      code,\n      telegram_user_id: fromId,\n      chat_id: String(chat.id),\n      chat_type: 'private',\n      telegram_username: userName,\n    });\n    if (bound.ok) {\n      const result = (bound.data && bound.data.result) || 'bound';\n      const textOut = result === 'already_bound'\n        ? 'Вы уже привязаны к этому аккаунту.'\n        : 'Готово: Telegram привязан. Теперь вы будете получать заявки.';\n      await send(textOut);\n      return { ok: true, action: 'bind', result };\n    }\n    if (bound.status === 0) {\n      await send('Сервис временно недоступен, попробуйте позже.');\n      return { ok: false, action: 'bind_unavailable' };\n    }\n    const info = errorInfo(bound);\n    const known = {\n      TelegramBindError: 'Не удалось привязаться. Проверьте код или обратитесь к администратору.',\n      TelegramRateLimited: 'Слишком много попыток. Попробуйте позже.',\n    };\n    await send(known[info.type] || 'Не удалось привязаться. Проверьте код.');\n    return { ok: true, action: 'bind_failed', result: info.type };\n  }\n\n  if (text === '/whoami') {\n    const who = await callErp('telegram_whoami', { telegram_user_id: fromId });\n    if (who.status === 0) {\n      await send('Сервис временно недоступен, попробуйте позже.');\n      return { ok: false, action: 'whoami_unavailable' };\n    }\n    const body = (who.ok && who.data) || {};\n    if (!body.bound) {\n      await send('Telegram не привязан. Отправьте /start КОД.');\n      return { ok: true, action: 'whoami_unbound' };\n    }\n    await send(`Вы: ${body.user}\\nЗаявок в ожидании: ${body.pending_requests || 0}`);\n    return { ok: true, action: 'whoami' };\n  }\n\n  if (text === '/unbind') {\n    const result = await callErp('telegram_unbind', { telegram_user_id: fromId });\n    if (result.status === 0) {\n      await send('Сервис временно недоступен, попробуйте позже.');\n      return { ok: false, action: 'unbind_unavailable' };\n    }\n    const kind = (result.data && result.data.result) || '';\n    await send(kind === 'unbound' ? 'Привязка отключена.' : 'Активной привязки не было.');\n    return { ok: true, action: 'unbind', result: kind };\n  }\n\n  await send('Команда не распознана. Доступны /start КОД, /whoami, /unbind.');\n  return { ok: true, action: 'unknown' };\n};\n",
+          "packageJson": "{}"
+        },
+        "input": {
+          "erp_base": "{{variables['ERP_BASE_URL']}}",
+          "erp_key": "{{variables['ERP_API_KEY']}}",
+          "erp_secret": "{{variables['ERP_API_SECRET']}}",
+          "tg_base": "{{variables['TELEGRAM_API_BASE']}}",
+          "tg_token": "{{variables['TELEGRAM_BOT_TOKEN']}}",
+          "raw": "{{trigger['output']['rawBody']}}"
+        }
+      },
+      "nextAction": null
+    }
+  }
+}

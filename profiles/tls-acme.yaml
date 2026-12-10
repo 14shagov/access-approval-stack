@@ -1,0 +1,10 @@
+# HTTP-01 снаружи приходит на 80; минимум один HTTPS-сайт слушает стандартный 443.
+services:
+  caddy:
+    ports:
+      - "${RFA_DIRECT_BIND_PREFIX:-}80:80"
+      - "${RFA_DIRECT_BIND_PREFIX:-}${ERP_PORT:-${RFA_DEFAULT_ERP_PORT}}:${ERP_PORT:-${RFA_DEFAULT_ERP_PORT}}"
+      - "${RFA_DIRECT_BIND_PREFIX:-}${AP_PORT:-${RFA_DEFAULT_AP_PORT}}:${AP_PORT:-${RFA_DEFAULT_AP_PORT}}"
+    environment:
+      ACME_EMAIL: ${ACME_EMAIL:?для TLS_MODE=acme задайте ACME_EMAIL}
+      ACME_CA: ${ACME_CA:-https://acme-v02.api.letsencrypt.org/directory}

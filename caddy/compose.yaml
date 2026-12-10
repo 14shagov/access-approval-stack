@@ -1,0 +1,34 @@
+# Caddy — единственная точка входа стека.
+# Публикуемые порты задаёт профиль TLS; backend и worker на хост не выходят.
+services:
+  caddy:
+    image: caddy:2.11.9-alpine
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    # Проверено в контейнере: admin API Caddy отвечает на 2019 порту.
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "-T", "3", "http://127.0.0.1:2019/config/"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    environment:
+      ERP_HOST: ${ERP_HOST:-${RFA_DEFAULT_ERP_HOST:?для STACK_MODE=vm задайте ERP_HOST}}
+      AP_HOST: ${AP_HOST:-${RFA_DEFAULT_AP_HOST:?для STACK_MODE=vm задайте AP_HOST}}
+      ERP_PORT: ${ERP_PORT:-${RFA_DEFAULT_ERP_PORT}}
+      AP_PORT: ${AP_PORT:-${RFA_DEFAULT_AP_PORT}}
+    volumes:
+      - ./Caddyfile.${TLS_MODE:-internal}:/etc/caddy/Caddyfile:ro
+      - ./common.caddy:/etc/caddy/common.caddy:ro
+      - caddy-data:/data
+      - caddy-config:/config
+      - caddy-logs:/var/log/caddy
+
+volumes:
+  caddy-data:
+  caddy-config:
+  caddy-logs:

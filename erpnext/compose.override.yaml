@@ -1,0 +1,132 @@
+# Наши правки поверх официальных файлов frappe_docker v4.3.0.
+# Последний в списке файлов одного include: обычный merge Compose.
+#
+# Здесь же healthcheck и restart: официальные файлы не трогаем, чтобы обновление
+# до новой версии frappe_docker было копированием трёх файлов.
+x-docker-logging: &docker-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  configurator:
+    logging: *docker-logging
+    environment:
+      DB_HOST: ${DB_HOST:-db}
+      DB_PORT: ${DB_PORT:-3306}
+      REDIS_CACHE: ${REDIS_CACHE:-redis-cache:6379}
+      REDIS_QUEUE: ${REDIS_QUEUE:-redis-queue:6379}
+
+  # Единственная точка входа — Caddy. Сайт внутри ERPNext называется erp.local,
+  # имя передаётся заголовком, чтобы открываться по localhost без правки hosts.
+  frontend:
+    logging: *docker-logging
+    environment:
+      FRAPPE_SITE_NAME_HEADER: ${ERPNEXT_SITE_NAME:-erp.local}
+      # За Caddy запрос приходит по HTTPS: сообщаем приложению исходную схему.
+      TRUST_UPSTREAM_FORWARDED_PROTO: "on"
+    restart: unless-stopped
+    # Проверяем, что nginx слушает порт. HTTP-проверку /api/method/ping использовать нельзя:
+    # до создания сайта nginx отвечает 404, и healthcheck не дал бы стеку подняться.
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+
+  backend:
+    logging: *docker-logging
+    restart: unless-stopped
+    # Собственный образ: официальный frappe/erpnext плюс приложение rfa_access (erpnext/Dockerfile).
+    # Контекст сборки — корень репозитория, поэтому приложение лежит в apps/.
+    build:
+      context: ..
+      dockerfile: erpnext/Dockerfile
+      args:
+        RFA_BASE_IMAGE: ${RFA_BASE_IMAGE:-frappe/erpnext:v16.60.0}
+    # /api/method/ping на backend отвечает 404 (нужен заголовок сайта),
+    # поэтому проверяем, что Gunicorn слушает порт 8000.
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8000"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+  websocket:
+    logging: *docker-logging
+    restart: unless-stopped
+    # Проверено в контейнере: node открывает TCP-соединение с портом 9000.
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - >
+          const s=require("net").connect(9000,"127.0.0.1");
+          s.on("connect",()=>{s.destroy();process.exit(0)});
+          s.on("error",()=>process.exit(1));
+          setTimeout(()=>process.exit(1),5000)
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  queue-short:
+    logging: *docker-logging
+    restart: unless-stopped
+    # В образе нет ps/pgrep: проверяем, что PID 1 — это именно воркер очереди.
+    healthcheck:
+      test: ["CMD", "sh", "-c", "tr '\\0' ' ' < /proc/1/cmdline | grep -q 'worker --queue short'"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  queue-long:
+    logging: *docker-logging
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "sh", "-c", "tr '\\0' ' ' < /proc/1/cmdline | grep -q 'worker --queue long'"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  scheduler:
+    logging: *docker-logging
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "sh", "-c", "tr '\\0' ' ' < /proc/1/cmdline | grep -q 'bench_helper frappe schedule'"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  redis-cache:
+    logging: *docker-logging
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  db:
+    logging: *docker-logging
+    # Официальный оверрайд даёт start_period 5s: при первом старте с пустым томом
+    # MariaDB инициализируется дольше, и первый `up` падал на `db is unhealthy`.
+    # Увеличиваем только в нашем файле; сам официальный файл не правим.
+    healthcheck:
+      start_period: 60s
+
+  redis-queue:
+    logging: *docker-logging
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
