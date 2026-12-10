@@ -43,6 +43,11 @@ def telegram_whoami(telegram_user_id: str):
 
 
 @frappe.whitelist(methods=["POST"])
+def telegram_pending(telegram_user_id: str, chat_id: str, page: int = 1, undelivered: bool = False):
+	return _telegram().pending(telegram_user_id, chat_id, page, undelivered)
+
+
+@frappe.whitelist(methods=["POST"])
 def telegram_unbind(telegram_user_id: str):
 	return _telegram().unbind(telegram_user_id)
 
@@ -50,6 +55,11 @@ def telegram_unbind(telegram_user_id: str):
 @frappe.whitelist(methods=["POST"])
 def prepare_notification(name: str):
 	return _telegram().prepare_notification(name)
+
+
+@frappe.whitelist(methods=["POST"])
+def claim_telegram_notification(name: str, chat_id: str):
+	return _telegram().claim_notification(name, chat_id)
 
 
 @frappe.whitelist(methods=["POST"])

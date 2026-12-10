@@ -33,12 +33,13 @@ export const code = async (inputs) => {
     return { ok: false, status: 0, data: {}, error: lastError };
   };
 
-  const callTg = async (method, payload) => {
+  const callTg = async (method, payload, signal) => {
     try {
       const response = await fetch(tgUrl(method), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+        signal,
       });
       return await response.json().catch(() => ({ ok: false }));
     } catch (error) {
@@ -46,11 +47,12 @@ export const code = async (inputs) => {
     }
   };
 
-  const reply = async (chatId, text) => callTg('sendMessage', {
+  const reply = async (chatId, text, replyMarkup, signal) => callTg('sendMessage', {
     chat_id: chatId,
     text,
     parse_mode: 'HTML',
-  });
+    reply_markup: replyMarkup,
+  }, signal);
 
   const errorInfo = (result) => {
     const payload = (result && result.data) || {};
@@ -63,6 +65,40 @@ export const code = async (inputs) => {
   const escapeHtml = (value) =>
     String(value ?? '').replace(/[&<>"]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
 
+  const buttons = (name, prefix, label = '') => [
+    { text: `${label}Согласовать`, callback_data: `${prefix}:${name}:a` },
+    { text: `${label}Отклонить`, callback_data: `${prefix}:${name}:r` },
+  ];
+
+  const deliverBacklog = async (telegramId, chatId) => {
+    const pending = await callErp('telegram_pending', {
+      telegram_user_id: telegramId, chat_id: String(chatId), undelivered: true,
+    });
+    if (!pending.ok || !pending.data.bound) return { sent: 0, failed: 1, hasMore: false };
+    let sent = 0;
+    let failed = 0;
+    for (const item of (pending.data.requests || []).slice(0, 10)) {
+      const payload = { name: item.name, chat_id: String(chatId) };
+      const claim = await callErp('claim_telegram_notification', payload);
+      if (!claim.ok) { failed++; continue; }
+      if (!claim.data.claimed) continue;
+      await sleep(1050); // Telegram ограничивает частоту отправки в один чат.
+      const text =
+        `<b>Заявка ${escapeHtml(item.name)}</b>\n` +
+        `Сотрудник: ${escapeHtml(item.employee)}\n` +
+        `Сервисы: ${(item.services || []).map(escapeHtml).join(', ')}\n` +
+        `Доступ до: ${escapeHtml(item.valid_until)}\n` +
+        `Автор: ${escapeHtml(item.author)}`;
+      const result = await reply(chatId, text, { inline_keyboard: [buttons(item.name, 'd')] }, AbortSignal.timeout(10_000));
+      const messageId = result.result && result.result.message_id;
+      if (!result.ok || !messageId) { failed++; continue; }
+      sent++;
+      const registered = await callErp('register_telegram_message', { ...payload, message_id: String(messageId) });
+      if (!registered.ok) failed++;
+    }
+    return { sent, failed, hasMore: pending.data.has_more };
+  };
+
   let update = {};
   try { update = JSON.parse(raw || '{}'); } catch (e) { return { ok: false, reason: 'bad_json' }; }
 
@@ -70,8 +106,10 @@ export const code = async (inputs) => {
     const query = update.callback_query;
     const data = String(query.data || '');
     const parts = data.split(':');
-    const valid = parts.length === 3 && parts[0] === 'd' && (parts[2] === 'a' || parts[2] === 'r');
     const fromId = String((query.from && query.from.id) || '');
+    const isPendingPage = parts[0] === 'p';
+    const valid = fromId && parts.length === 3 && parts[1] && (parts[0] === 'd' || isPendingPage) &&
+      (parts[2] === 'a' || parts[2] === 'r');
 
     if (!valid) {
       await callTg('answerCallbackQuery', { callback_query_id: query.id, text: 'Сообщение устарело.', show_alert: false });
@@ -129,6 +167,16 @@ export const code = async (inputs) => {
     let msgsOk = false;
     let rowsCount = 0;
     if (applied) {
+      const menu = query.message;
+      const keyboard = menu?.reply_markup?.inline_keyboard;
+      if (isPendingPage && menu?.chat?.type === 'private' && Array.isArray(keyboard)) {
+        await callTg('editMessageReplyMarkup', {
+          chat_id: menu.chat.id,
+          message_id: menu.message_id,
+          reply_markup: { inline_keyboard: keyboard.filter((row) => !row.some((button) =>
+            button.callback_data === `p:${name}:a` || button.callback_data === `p:${name}:r`)) },
+        });
+      }
       const messages = await callErp('get_telegram_messages', { name });
       msgsOk = !!(messages && messages.ok);
       const rows = (messages.ok && messages.data && messages.data.messages) || [];
@@ -201,7 +249,12 @@ export const code = async (inputs) => {
         ? 'Вы уже привязаны к этому аккаунту.'
         : 'Готово: Telegram привязан. Теперь вы будете получать заявки.';
       await send(textOut);
-      return { ok: true, action: 'bind', result };
+      const backlog = await deliverBacklog(fromId, chat.id);
+      if (backlog.hasMore || backlog.failed) {
+        await sleep(1050);
+        await send('Все назначенные вам заявки в ожидании доступны через /pending.');
+      }
+      return { ok: true, action: 'bind', result, backlog };
     }
     if (bound.status === 0) {
       await send('Сервис временно недоступен, попробуйте позже.');
@@ -227,8 +280,40 @@ export const code = async (inputs) => {
       await send('Telegram не привязан. Отправьте /start КОД.');
       return { ok: true, action: 'whoami_unbound' };
     }
-    await send(`Вы: ${body.user}\nЗаявок в ожидании: ${body.pending_requests || 0}`);
+    await send(`Вы: ${escapeHtml(body.user)}\nЗаявок в ожидании: ${body.pending_requests || 0}`);
     return { ok: true, action: 'whoami' };
+  }
+
+  if (text.split(/\s+/, 1)[0] === '/pending') {
+    const match = /^\/pending(?:\s+([1-9][0-9]{0,5}))?$/.exec(text);
+    if (!match) {
+      await send('Используйте /pending или /pending 2 (номер страницы).');
+      return { ok: true, action: 'pending_hint' };
+    }
+    const page = Number(match[1] || 1);
+    const pending = await callErp('telegram_pending', { telegram_user_id: fromId, chat_id: String(chat.id), page });
+    if (!pending.ok) {
+      const error = errorInfo(pending);
+      await send(error.type === 'AccessRequestForbidden'
+        ? 'Нет прав на просмотр заявок согласующего.'
+        : 'Не удалось получить список. Попробуйте позже.');
+      return { ok: false, action: 'pending_failed' };
+    }
+    if (!pending.data.bound) {
+      await send('Telegram не привязан. Отправьте /start КОД.');
+      return { ok: true, action: 'pending_unbound' };
+    }
+    const requests = pending.data.requests || [];
+    if (!requests.length) {
+      await send(page === 1 ? 'Назначенных вам заявок в ожидании нет.' : 'На этой странице нет заявок. Начните с /pending.');
+      return { ok: true, action: 'pending_empty' };
+    }
+    const lines = requests.map((item, i) => `${i + 1}. ${escapeHtml(item.name)} — ${escapeHtml(String(item.employee || '—').slice(0, 120))}`);
+    const more = pending.data.has_more ? `\nСледующая страница: /pending ${page + 1}` : '';
+    const result = await reply(chat.id, `<b>Заявки в ожидании (стр. ${page})</b>\n${lines.join('\n')}${more}`, {
+      inline_keyboard: requests.map((item, i) => buttons(item.name, 'p', `${i + 1}. `)),
+    });
+    return { ok: !!result.ok, action: 'pending', count: requests.length };
   }
 
   if (text === '/unbind') {
@@ -242,6 +327,6 @@ export const code = async (inputs) => {
     return { ok: true, action: 'unbind', result: kind };
   }
 
-  await send('Команда не распознана. Доступны /start КОД, /whoami, /unbind.');
+  await send('Команда не распознана. Доступны /start КОД, /whoami, /pending, /unbind.');
   return { ok: true, action: 'unknown' };
 };

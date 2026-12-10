@@ -14,6 +14,9 @@ from rfa_access.access_request.decisions import apply_decision
 
 INTEGRATION_ROLE = "Access Integration"
 APPROVER_ROLE = "Access Approver"
+PENDING_PAGE_SIZE = 10
+DELIVERY_LEASE_SECONDS = 120
+MESSAGE_DOCTYPE = "Access Request Telegram Message"
 
 # Нейтральный текст: одинаков для неверного и несуществующего кода.
 INVALID_CODE_MESSAGE = "Неверный или недействительный код."
@@ -214,7 +217,7 @@ def whoami(telegram_user_id) -> dict:
 	user = binding.user
 	enabled = bool(frappe.db.get_value("User", user, "enabled"))
 	roles = [role for role in frappe.get_roles(user) if role not in ("All", "Guest", "Desk User")]
-	pending = frappe.db.count("Access Request", {"owner": user, "status": "Pending"})
+	pending_count = frappe.db.count("Access Request", _pending_filters(user)) if enabled and APPROVER_ROLE in roles else 0
 	return {
 		"ok": True,
 		"bound": True,
@@ -222,7 +225,48 @@ def whoami(telegram_user_id) -> dict:
 		"user_full_name": frappe.db.get_value("User", user, "full_name"),
 		"enabled": enabled,
 		"roles": roles,
-		"pending_requests": pending,
+		"pending_requests": pending_count,
+	}
+
+
+def _pending_filters(user: str) -> dict:
+	return {"approver": user, "status": "Pending"}
+
+
+def _require_active_approver(user: str) -> None:
+	if not frappe.db.get_value("User", user, "enabled"):
+		frappe.throw(_("Пользователь привязки отключён."), exc=ex.AccessRequestForbidden)
+	if APPROVER_ROLE not in frappe.get_roles(user):
+		frappe.throw(_("Пользователь привязки не является согласующим."), exc=ex.AccessRequestForbidden)
+
+
+def pending(telegram_user_id: str, chat_id: str, page: int = 1, undelivered: bool = False) -> dict:
+	"""Вручную — страница всех Pending; после привязки — первая десятка без карточки в этом чате."""
+	require_integration()
+	binding = active_binding(telegram_user_id)
+	if not binding or binding.chat_id != chat_id:
+		return {"bound": False}
+	_require_active_approver(binding.user)
+	if not 1 <= page <= 999_999 or (undelivered and page != 1):
+		frappe.throw(_("Некорректный номер страницы."), exc=ex.TelegramBindError)
+
+	# Низкоуровневый запрос под учёткой интеграции, строго к назначенному согласующему,
+	# взятому из активной привязки. LEFT JOIN нужен только для автоматической доставки.
+	request = frappe.qb.DocType("Access Request")
+	query = frappe.qb.from_(request).select(request.name)
+	for field, value in _pending_filters(binding.user).items():
+		query = query.where(request[field] == value)
+	if undelivered:
+		message = frappe.qb.DocType(MESSAGE_DOCTYPE)
+		query = query.left_join(message).on((message.request == request.name) & (message.chat_id == chat_id))
+		query = query.where(message.name.isnull())
+	rows = query.orderby(request.creation, request.name).limit(PENDING_PAGE_SIZE + 1).offset(
+		(page - 1) * PENDING_PAGE_SIZE
+	).run()
+	return {
+		"bound": True,
+		"requests": [_message_payload(frappe.get_doc("Access Request", row[0])) for row in rows[:PENDING_PAGE_SIZE]],
+		"has_more": len(rows) > PENDING_PAGE_SIZE,
 	}
 
 
@@ -265,6 +309,34 @@ def prepare_notification(name: str) -> dict:
 		return {"ok": True, "chat_ids": [], "message": payload, "approver": approver}
 
 	return {"ok": True, "chat_ids": recipients, "message": payload, "approver": approver}
+
+
+def _delivery_key(name: str, chat_id: str) -> str:
+	return f"rfa:telegram_delivery:{name}:{chat_id}"
+
+
+def claim_notification(name: str, chat_id: str) -> dict:
+	"""Сериализует обычную доставку и догоняющую отправку по паре (заявка, чат)."""
+	require_integration()
+	row = frappe.db.get_value("Access Request", name, ["status", "approver"], as_dict=True)
+	if not row or row.status != "Pending" or not row.approver:
+		return {"claimed": False, "reason": "ineligible"}
+	if not frappe.db.get_value("User", row.approver, "enabled") or APPROVER_ROLE not in frappe.get_roles(row.approver):
+		return {"claimed": False, "reason": "ineligible"}
+	if not frappe.db.exists("Telegram Binding", {"user": row.approver, "chat_id": chat_id, "is_active": 1}):
+		return {"claimed": False, "reason": "ineligible"}
+
+	filters = {"request": name, "chat_id": chat_id}
+	if frappe.db.exists(MESSAGE_DOCTYPE, filters):
+		return {"claimed": False, "reason": "sent"}
+	key = frappe.cache.make_key(_delivery_key(name, chat_id))
+	if not frappe.cache.set(key, 1, nx=True, ex=DELIVERY_LEASE_SECONDS):
+		return {"claimed": False, "reason": "busy"}
+	# Повторяем чтение без прежнего snapshot: первая доставка могла записаться
+	# перед получением аренды. FOR UPDATE освобождается при завершении этого POST.
+	if frappe.db.get_value(MESSAGE_DOCTYPE, filters, "name", for_update=True):
+		return {"claimed": False, "reason": "sent"}
+	return {"claimed": True}
 
 
 def register_message(name: str, chat_id, message_id) -> dict:
@@ -325,15 +397,8 @@ def decide_from_telegram(name: str, decision: str, telegram_user_id) -> dict:
 			_("Telegram не привязан. Отправьте /start КОД."),
 			exc=ex.AccessRequestNotBound,
 		)
-	user = binding.user
-	if not frappe.db.get_value("User", user, "enabled"):
-		frappe.throw(_("Пользователь привязки отключён."), exc=ex.AccessRequestForbidden)
-	if APPROVER_ROLE not in frappe.get_roles(user):
-		frappe.throw(
-			_("Пользователь привязки не является согласующим."),
-			exc=ex.AccessRequestForbidden,
-		)
-	return apply_decision(name, decision, user, via="Telegram")
+	_require_active_approver(binding.user)
+	return apply_decision(name, decision, binding.user, via="Telegram")
 
 
 # --- приглашения ---------------------------------------------------------------

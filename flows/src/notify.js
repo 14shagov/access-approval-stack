@@ -49,6 +49,7 @@ export const code = async (inputs) => {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(10_000),
         });
         const data = await response.json().catch(() => ({}));
         if (!data.ok && data.error_code === 429 && attempt < attempts) {
@@ -58,8 +59,8 @@ export const code = async (inputs) => {
         }
         return data;
       } catch (error) {
-        if (attempt === attempts) return { ok: false, error_code: 0, description: 'network' };
-        await sleep(500);
+        // Telegram мог принять POST до обрыва. Повторяем только явный HTTP 429.
+        return { ok: false, error_code: 0, description: 'network' };
       }
     }
     return { ok: false, error_code: 0, description: 'network' };
@@ -75,11 +76,6 @@ export const code = async (inputs) => {
   const chatIds = (prepared.data && prepared.data.chat_ids) || [];
   const message = (prepared.data && prepared.data.message) || {};
   if (!chatIds.length) return { ok: true, sent: 0, skipped: 0, failed: 0, reason: 'no_recipients' };
-
-  const existing = await callErp('get_telegram_messages', { name: request_name });
-  const already = new Set(
-    (((existing.data && existing.data.messages) || []).map((row) => String(row.chat_id)))
-  );
 
   const escapeHtml = (value) =>
     String(value ?? '').replace(/[&<>"]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
@@ -104,20 +100,23 @@ export const code = async (inputs) => {
   const failed = [];
 
   for (const chatId of chatIds) {
-    if (already.has(String(chatId))) { skipped++; continue; }
+    const payload = { name: request_name, chat_id: String(chatId) };
+    const claim = await callErp('claim_telegram_notification', payload);
+    if (!claim.ok) { failed.push({ chat_id: String(chatId), stage: 'claim' }); continue; }
+    if (!claim.data.claimed) { skipped++; continue; }
     const result = await callTg('sendMessage', {
       chat_id: chatId,
       text,
       parse_mode: 'HTML',
       reply_markup: replyMarkup,
     });
-    if (result && result.ok) {
+    const messageId = result && result.result && result.result.message_id;
+    if (result && result.ok && messageId) {
       sent++;
-      await callErp('register_telegram_message', {
-        name: request_name,
-        chat_id: String(chatId),
-        message_id: String(result.result && result.result.message_id),
+      const registered = await callErp('register_telegram_message', {
+        ...payload, message_id: String(messageId),
       });
+      if (!registered.ok) failed.push({ chat_id: String(chatId), stage: 'register' });
     } else {
       failed.push({ chat_id: String(chatId), error: (result && result.error_code) || 0 });
     }
